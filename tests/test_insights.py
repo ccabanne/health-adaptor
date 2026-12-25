@@ -328,3 +328,160 @@ def test_build_sparkline_svg_and_edge_cases():
     assert "<polyline" not in single
 
     assert insights.build_sparkline_svg([], start, end, set(), "Empty") == ""
+
+
+def test_parse_sheet_rows_window_skips_out_of_range_rows_before_parsing():
+    class _BoomCell:
+        def __str__(self) -> str:
+            raise AssertionError("Out-of-window row column should never be parsed")
+
+    raw_rows = [
+        sheets.SHEET_HEADERS,
+        ["2025-01-01", *[_BoomCell() for _ in range(22)]],
+        ["2026-11-24", *[_BoomCell() for _ in range(22)]],
+        SAMPLE_ROWS[1],  # 2026-12-01
+        SAMPLE_ROWS[2],  # 2026-12-23
+        SAMPLE_ROWS[4],  # 2026-12-24
+        ["2026-12-25", *[_BoomCell() for _ in range(22)]],
+    ]
+    parsed = insights.parse_sheet_rows(raw_rows, min_date="2026-11-25", max_date="2026-12-24")
+    assert [e["date"] for e in parsed] == ["2026-12-01", "2026-12-23", "2026-12-24"]
+    assert parsed[-1]["notes"] == "Rested after holiday"
+
+
+def test_compute_trend_stats_skip_sparklines_and_prompt_reuses_30d_rows():
+    entries = insights.parse_sheet_rows(SAMPLE_ROWS)
+    stats_svg = insights.compute_trend_stats(entries, today=date(2026, 12, 24), include_sparklines=True)
+    stats_no_svg = insights.compute_trend_stats(entries, today=date(2026, 12, 24), include_sparklines=False)
+
+    assert all(m.sparkline_svg.startswith("<svg") for m in stats_svg.metrics)
+    assert all(m.sparkline_svg == "" for m in stats_no_svg.metrics)
+    assert stats_svg.to_snapshot_dict() == stats_no_svg.to_snapshot_dict()
+    assert stats_svg.notable_days == stats_no_svg.notable_days
+    assert len(stats_no_svg.entries_30d_rows) == 3
+
+    # Prompt reuses cached 30d rows even if full entries list isn't passed again
+    sys_a, usr_a = insights.build_insights_prompt(stats_svg, entries)
+    sys_b, usr_b = insights.build_insights_prompt(stats_no_svg, [])
+    assert sys_a == sys_b
+    assert usr_a == usr_b
+
+    # Manually constructed TrendStats without entries_30d_rows still falls back to scanning entries
+    manual_stats = insights.TrendStats(as_of_date="2026-12-24", entries_7d=2, entries_30d=3)
+    _sys_m, usr_m = insights.build_insights_prompt(manual_stats, entries)
+    assert "2026-12-24" in usr_m
+    assert "2026-12-01" in usr_m
+
+
+def test_insights_cache_avoids_double_fetch_invalidates_on_submit_and_never_caches_errors(monkeypatch):
+    index.clear_recent_rows_cache()
+    client, csrf = _setup_env(monkeypatch)
+    read_calls = 0
+    should_fail = False
+
+    async def fake_read(limit=60, **kwargs):
+        nonlocal read_calls
+        read_calls += 1
+        if should_fail:
+            return [], "Temporary webhook error"
+        return SAMPLE_ROWS, None
+
+    async def fake_llm(sys_prompt, usr_prompt, **kwargs):
+        return insights.LLMResult(
+            text="## 7-Day Snapshot vs. 30-Day Baseline\n- Cached OK.",
+            provider="gemini",
+            model="gemini-flash-latest",
+        )
+
+    async def fake_doctor(submission, **kwargs):
+        from api import forms
+
+        return forms.DoctorFormResult(mode="direct_post", submitted=True, prefill_url=None, status_code=200)
+
+    async def fake_append_webhook(row_values, **kwargs):
+        return True, None
+
+    monkeypatch.setattr(index.sheets, "read_reflections_via_webhook", fake_read)
+    monkeypatch.setattr(index.insights, "generate_llm_summary", fake_llm)
+    monkeypatch.setattr(index.forms, "submit_doctor_form", fake_doctor)
+    monkeypatch.setattr(index.sheets, "append_reflection_via_webhook", fake_append_webhook)
+
+    # 1. GET /insights -> POST /insights/generate hits cache (only 1 read call!)
+    assert client.get("/insights").status_code == 200
+    assert read_calls == 1
+    assert client.post("/insights/generate", data={"csrf_token": csrf}).status_code == 200
+    assert read_calls == 1
+
+    # 2. POST /submit invalidates cache -> next GET /insights re-fetches
+    resp_sub = client.post(
+        "/submit",
+        data={
+            "csrf_token": csrf,
+            "date": "2026-12-24",
+            "bedtime": "23:00",
+            "wake_time": "07:00",
+            "hours_slept": "8.00",
+            "hrv_ms": "50.0",
+            "anxiety": "1",
+            "sensitivity": "1",
+            "outlook": "8",
+            "mental_speed": "8",
+            "notes": "Fresh submission invalidates cache",
+        },
+    )
+    assert resp_sub.status_code == 200
+    assert client.get("/insights").status_code == 200
+    assert read_calls == 2
+
+    # 3. Errors are never cached
+    index.clear_recent_rows_cache()
+    should_fail = True
+    r_err = client.get("/insights")
+    assert r_err.status_code == 200
+    assert "Temporary webhook error" in r_err.text
+    assert read_calls == 3
+
+    should_fail = False
+    r_ok = client.get("/insights")
+    assert r_ok.status_code == 200
+    assert "Temporary webhook error" not in r_ok.text
+    assert read_calls == 4
+
+
+def test_weekly_digest_skips_sparklines_on_large_history(monkeypatch):
+    client, _csrf = _setup_env(monkeypatch)
+    seen_include_sparklines: list[bool] = []
+    orig_compute = insights.compute_trend_stats
+
+    def spy_compute(entries, today=None, include_sparklines=True):
+        seen_include_sparklines.append(include_sparklines)
+        return orig_compute(entries, today=today, include_sparklines=include_sparklines)
+
+    async def fake_read(limit=60, **kwargs):
+        return SAMPLE_ROWS, None
+
+    async def fake_llm(sys_prompt, usr_prompt, **kwargs):
+        return insights.LLMResult(
+            text="## 7-Day Snapshot vs. 30-Day Baseline\n- Digest OK.",
+            provider="gemini",
+            model="gemini-flash-latest",
+        )
+
+    async def fake_send_email(*args, **kwargs):
+        return True, None
+
+    async def fake_append_digest(*args, **kwargs):
+        return True, None
+
+    monkeypatch.setattr(index.insights, "compute_trend_stats", spy_compute)
+    monkeypatch.setattr(index.sheets, "read_reflections_via_webhook", fake_read)
+    monkeypatch.setattr(index.insights, "generate_llm_summary", fake_llm)
+    monkeypatch.setattr(index.sheets, "send_digest_email_via_webhook", fake_send_email)
+    monkeypatch.setattr(index.sheets, "append_digest_via_webhook", fake_append_digest)
+
+    r_ok = client.post(
+        "/api/digest/weekly",
+        headers={"Authorization": "Bearer cron-secret-xyz"},
+    )
+    assert r_ok.status_code == 200
+    assert seen_include_sparklines == [False]

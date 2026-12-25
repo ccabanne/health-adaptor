@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+import time
 from typing import Any
 from urllib.parse import quote
 
@@ -11,6 +13,17 @@ logger = logging.getLogger(__name__)
 
 SHEETS_API_BASE = "https://sheets.googleapis.com/v4/spreadsheets"
 HTTP_TIMEOUT_SECONDS = 15.0
+
+_ROW_COUNT_HINT_TTL_SECONDS = 300.0
+_ROW_COUNT_HINT_MAX_ENTRIES = 64
+_BOUNDED_READ_MIN_ROWS = 120
+_CHECK_TAIL_MIN_ROWS = 80
+_CHECK_TAIL_WINDOW = 30
+_READ_TAIL_BUFFER = 10
+
+_ROW_COUNT_HINTS: dict[tuple[str, str], tuple[int, float]] = {}
+_A1_ROW_NUM_RE = re.compile(r"[A-Za-z]+(\d+)")
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 SHEET_HEADERS: list[str] = [
     "Date",
@@ -181,6 +194,45 @@ async def ensure_headers(
         return False, f"Network error updating Google Sheets headers: {exc}"
 
 
+def clear_row_count_hints() -> None:
+    _ROW_COUNT_HINTS.clear()
+
+
+def _record_row_count_hint(sid: str, name: str, row_count: int) -> None:
+    if row_count < 1:
+        return
+    key = (sid, name)
+    if key not in _ROW_COUNT_HINTS and len(_ROW_COUNT_HINTS) >= _ROW_COUNT_HINT_MAX_ENTRIES:
+        oldest_key = min(_ROW_COUNT_HINTS, key=lambda k: _ROW_COUNT_HINTS[k][1])
+        _ROW_COUNT_HINTS.pop(oldest_key, None)
+    _ROW_COUNT_HINTS[key] = (row_count, time.monotonic())
+
+
+def _clear_row_count_hint(sid: str, name: str) -> None:
+    _ROW_COUNT_HINTS.pop((sid, name), None)
+
+
+def _get_row_count_hint(sid: str, name: str) -> int | None:
+    entry = _ROW_COUNT_HINTS.get((sid, name))
+    if entry is None:
+        return None
+    count, recorded_at = entry
+    if time.monotonic() - recorded_at > _ROW_COUNT_HINT_TTL_SECONDS:
+        _ROW_COUNT_HINTS.pop((sid, name), None)
+        return None
+    return count
+
+
+def _parse_end_row_from_a1_range(a1_range: Any) -> int | None:
+    if not isinstance(a1_range, str) or not a1_range:
+        return None
+    cell_part = a1_range.rsplit("!", 1)[-1]
+    matches = _A1_ROW_NUM_RE.findall(cell_part)
+    if not matches:
+        return None
+    return max(int(num) for num in matches)
+
+
 def _get_sheet_config(
     spreadsheet_id: str | None = None,
     sheet_name: str | None = None,
@@ -190,9 +242,28 @@ def _get_sheet_config(
     return sid.strip(), (name.strip() or "Reflections")
 
 
-def _format_range(sheet_name: str, a1_cells: str) -> str:
+def _format_a1_range(sheet_name: str, a1_cells: str) -> str:
     escaped = sheet_name.replace("'", "''")
-    return quote(f"'{escaped}'!{a1_cells}", safe="!")
+    return f"'{escaped}'!{a1_cells}"
+
+
+def _format_range(sheet_name: str, a1_cells: str) -> str:
+    return quote(_format_a1_range(sheet_name, a1_cells), safe="!")
+
+
+def _raw_json_lacks_iso_date(raw: bytes, target: str) -> bool:
+    if not _ISO_DATE_RE.match(target):
+        return False
+    if not (raw[:32].lstrip().startswith(b"{") and raw[-32:].rstrip().endswith(b"}")):
+        return False
+    return target.encode("ascii") not in raw
+
+
+def _scan_column_for_target(values: list[Any], target: str) -> bool:
+    for row in reversed(values):
+        if row and str(row[0]).strip() == target:
+            return True
+    return False
 
 
 async def check_already_logged(
@@ -206,35 +277,75 @@ async def check_already_logged(
     if not sid:
         return False, "Google Sheets SPREADSHEET_ID is not configured."
 
-    range_ref = _format_range(name, "A:A")
-    url = f"{SHEETS_API_BASE}/{sid}/values/{range_ref}"
     headers = {"Authorization": f"Bearer {access_token}"}
+    target = today_str.strip()
+
+    async def _run(http_client: httpx.AsyncClient) -> tuple[bool, str | None]:
+        hint = _get_row_count_hint(sid, name)
+        if hint is not None and hint > _CHECK_TAIL_MIN_ROWS and _ISO_DATE_RE.match(target):
+            tail_start = max(2, hint - _CHECK_TAIL_WINDOW)
+            tail_ref = _format_range(name, f"A{tail_start}:A")
+            tail_resp = await http_client.get(
+                f"{SHEETS_API_BASE}/{sid}/values/{tail_ref}",
+                headers=headers,
+            )
+            if tail_resp.status_code == 200:
+                try:
+                    tail_payload = tail_resp.json()
+                except ValueError:
+                    return False, "Invalid response while checking Google Sheets."
+                tail_values = tail_payload.get("values") or []
+                if tail_values:
+                    _record_row_count_hint(sid, name, tail_start - 1 + len(tail_values))
+                    if _scan_column_for_target(tail_values, target):
+                        return True, None
+                    first_iso: str | None = None
+                    for row in tail_values:
+                        if row:
+                            cell = str(row[0]).strip()
+                            if _ISO_DATE_RE.match(cell):
+                                first_iso = cell
+                                break
+                    if first_iso is not None and first_iso < target:
+                        return False, None
+            elif tail_resp.status_code == 400:
+                _clear_row_count_hint(sid, name)
+            else:
+                logger.warning(
+                    "Sheets GET returned status %s: %s",
+                    tail_resp.status_code,
+                    tail_resp.text[:2000],
+                )
+                return False, f"Could not check Google Sheets (HTTP {tail_resp.status_code})."
+
+        range_ref = _format_range(name, "A:A")
+        url = f"{SHEETS_API_BASE}/{sid}/values/{range_ref}"
+        resp = await http_client.get(url, headers=headers)
+        if resp.status_code != 200:
+            logger.warning("Sheets GET returned status %s: %s", resp.status_code, resp.text[:2000])
+            return False, f"Could not check Google Sheets (HTTP {resp.status_code})."
+
+        if _raw_json_lacks_iso_date(resp.content, target):
+            return False, None
+
+        try:
+            payload = resp.json()
+        except ValueError:
+            return False, "Invalid response while checking Google Sheets."
+
+        values = payload.get("values") or []
+        if values:
+            _record_row_count_hint(sid, name, len(values))
+        return _scan_column_for_target(values, target), None
 
     try:
         if client is not None:
-            resp = await client.get(url, headers=headers)
-        else:
-            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as owned_client:
-                resp = await owned_client.get(url, headers=headers)
+            return await _run(client)
+        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as owned_client:
+            return await _run(owned_client)
     except httpx.HTTPError as exc:
         logger.warning("Sheets duplicate check failed: %s", exc)
         return False, "Could not verify whether today is already logged in Google Sheets."
-
-    if resp.status_code != 200:
-        logger.warning("Sheets GET returned status %s: %s", resp.status_code, resp.text[:2000])
-        return False, f"Could not check Google Sheets (HTTP {resp.status_code})."
-
-    try:
-        payload = resp.json()
-    except ValueError:
-        return False, "Invalid response while checking Google Sheets."
-
-    values = payload.get("values") or []
-    target = today_str.strip()
-    for row in values:
-        if row and str(row[0]).strip() == target:
-            return True, None
-    return False, None
 
 
 async def append_reflection(
@@ -271,6 +382,13 @@ async def append_reflection(
         return False, f"Network error saving to Google Sheets: {exc}"
 
     if 200 <= resp.status_code < 300:
+        try:
+            updated_range = (resp.json().get("updates") or {}).get("updatedRange")
+        except ValueError:
+            updated_range = None
+        end_row = _parse_end_row_from_a1_range(updated_range)
+        if end_row is not None:
+            _record_row_count_hint(sid, name, end_row)
         return True, None
 
     logger.warning("Sheets append returned status %s: %s", resp.status_code, resp.text[:2000])
@@ -373,6 +491,18 @@ async def append_reflection_via_webhook(
     return True, None
 
 
+def _slice_and_stringify_rows(
+    header_raw: list[Any],
+    data_raw: list[list[Any]],
+    limit: int,
+) -> list[list[str]]:
+    header_row = [str(c) for c in header_raw]
+    if limit > 0 and len(data_raw) > limit:
+        data_raw = data_raw[-limit:]
+    data_rows = [[str(c) for c in row] for row in data_raw]
+    return [header_row, *data_rows]
+
+
 async def read_reflections(
     access_token: str,
     limit: int = 60,
@@ -384,36 +514,173 @@ async def read_reflections(
     if not sid:
         return [], "Google Sheets SPREADSHEET_ID is not configured."
 
-    range_ref = _format_range(name, "A:W")
-    url = f"{SHEETS_API_BASE}/{sid}/values/{range_ref}"
     headers = {"Authorization": f"Bearer {access_token}"}
+
+    async def _fetch_full(http_client: httpx.AsyncClient) -> tuple[list[list[str]], str | None]:
+        range_ref = _format_range(name, "A:W")
+        url = f"{SHEETS_API_BASE}/{sid}/values/{range_ref}"
+        resp = await http_client.get(url, headers=headers)
+        if resp.status_code != 200:
+            logger.warning("Sheets read returned status %s: %s", resp.status_code, resp.text[:2000])
+            return [], _extract_error_message(resp)
+
+        try:
+            values = resp.json().get("values") or []
+        except ValueError:
+            return [], "Invalid response while reading Google Sheets."
+
+        if not values:
+            return [], None
+        _record_row_count_hint(sid, name, len(values))
+        return _slice_and_stringify_rows(values[0], values[1:], limit), None
+
+    async def _fetch_grid_row_count(http_client: httpx.AsyncClient) -> int | None:
+        meta_resp = await http_client.get(
+            f"{SHEETS_API_BASE}/{sid}",
+            headers=headers,
+            params={"fields": "sheets(properties(title,gridProperties.rowCount))"},
+        )
+        if meta_resp.status_code != 200:
+            return None
+        try:
+            sheets_list = meta_resp.json().get("sheets") or []
+        except ValueError:
+            return None
+        for entry in sheets_list:
+            props = entry.get("properties") or {}
+            if props.get("title") == name:
+                grid = props.get("gridProperties") or {}
+                row_count = grid.get("rowCount")
+                if isinstance(row_count, int) and row_count > 0:
+                    return row_count
+        return None
+
+    async def _fetch_bounded_tail(
+        http_client: httpx.AsyncClient,
+        est_rows: int,
+    ) -> tuple[list[list[str]] | None, str | None]:
+        fetch_window = limit + _READ_TAIL_BUFFER
+        start = max(2, est_rows - fetch_window + 1)
+        batch_resp = await http_client.get(
+            f"{SHEETS_API_BASE}/{sid}/values:batchGet",
+            headers=headers,
+            params=[
+                ("ranges", _format_a1_range(name, "A1:W1")),
+                ("ranges", _format_a1_range(name, f"A{start}:W")),
+            ],
+        )
+        if batch_resp.status_code in {400, 404}:
+            _clear_row_count_hint(sid, name)
+            return None, None
+        if batch_resp.status_code != 200:
+            logger.warning(
+                "Sheets batchGet returned status %s: %s",
+                batch_resp.status_code,
+                batch_resp.text[:2000],
+            )
+            return [], _extract_error_message(batch_resp)
+
+        try:
+            value_ranges = batch_resp.json().get("valueRanges") or []
+        except ValueError:
+            return [], "Invalid response while reading Google Sheets."
+
+        if len(value_ranges) < 2:
+            return None, None
+
+        hdr_vals = value_ranges[0].get("values") or []
+        if not hdr_vals:
+            return [], None
+        header_raw = hdr_vals[0]
+        tail_rows = value_ranges[1].get("values") or []
+
+        if len(tail_rows) >= limit or start == 2:
+            _record_row_count_hint(sid, name, start - 1 + len(tail_rows))
+            return _slice_and_stringify_rows(header_raw, tail_rows, limit), None
+
+        if tail_rows:
+            actual_end = start - 1 + len(tail_rows)
+            _record_row_count_hint(sid, name, actual_end)
+            prefix_start = max(2, actual_end - fetch_window + 1)
+            prefix_end = start - 1
+            prefix_ref = _format_range(name, f"A{prefix_start}:W{prefix_end}")
+            prefix_resp = await http_client.get(
+                f"{SHEETS_API_BASE}/{sid}/values/{prefix_ref}",
+                headers=headers,
+            )
+            if prefix_resp.status_code == 200:
+                try:
+                    prefix_rows = prefix_resp.json().get("values") or []
+                except ValueError:
+                    return [], "Invalid response while reading Google Sheets."
+                combined = prefix_rows + tail_rows
+                if len(combined) >= limit or prefix_start == 2:
+                    return _slice_and_stringify_rows(header_raw, combined, limit), None
+            return None, None
+
+        # Tail landed in trailing blank rows (e.g., default 1000-row grid or pre-allocated rows).
+        # Probe column A (1 column instead of 23) to locate the actual last populated row.
+        col_a_ref = _format_range(name, "A:A")
+        col_a_resp = await http_client.get(
+            f"{SHEETS_API_BASE}/{sid}/values/{col_a_ref}",
+            headers=headers,
+        )
+        if col_a_resp.status_code != 200:
+            return None, None
+        try:
+            col_a_vals = col_a_resp.json().get("values") or []
+        except ValueError:
+            return None, None
+
+        actual_end = len(col_a_vals)
+        if actual_end <= 1:
+            _record_row_count_hint(sid, name, max(1, actual_end))
+            return [[str(c) for c in header_raw]], None
+
+        _record_row_count_hint(sid, name, actual_end)
+        tail2_start = max(2, actual_end - fetch_window + 1)
+        tail2_ref = _format_range(name, f"A{tail2_start}:W{actual_end}")
+        tail2_resp = await http_client.get(
+            f"{SHEETS_API_BASE}/{sid}/values/{tail2_ref}",
+            headers=headers,
+        )
+        if tail2_resp.status_code != 200:
+            return None, None
+        try:
+            tail2_rows = tail2_resp.json().get("values") or []
+        except ValueError:
+            return [], "Invalid response while reading Google Sheets."
+        return _slice_and_stringify_rows(header_raw, tail2_rows, limit), None
+
+    async def _run(http_client: httpx.AsyncClient) -> tuple[list[list[str]], str | None]:
+        if limit <= 0:
+            return await _fetch_full(http_client)
+
+        threshold = max(limit + 20, _BOUNDED_READ_MIN_ROWS)
+        hint = _get_row_count_hint(sid, name)
+        if hint is not None:
+            if hint > threshold:
+                bounded_rows, bounded_err = await _fetch_bounded_tail(http_client, hint)
+                if bounded_rows is not None or bounded_err is not None:
+                    return bounded_rows or [], bounded_err
+            return await _fetch_full(http_client)
+
+        grid_rows = await _fetch_grid_row_count(http_client)
+        if grid_rows is not None and grid_rows > threshold:
+            bounded_rows, bounded_err = await _fetch_bounded_tail(http_client, grid_rows)
+            if bounded_rows is not None or bounded_err is not None:
+                return bounded_rows or [], bounded_err
+
+        return await _fetch_full(http_client)
 
     try:
         if client is not None:
-            resp = await client.get(url, headers=headers)
-        else:
-            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as owned_client:
-                resp = await owned_client.get(url, headers=headers)
+            return await _run(client)
+        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as owned_client:
+            return await _run(owned_client)
     except httpx.HTTPError as exc:
         logger.warning("Sheets read failed: %s", exc)
         return [], f"Network error reading Google Sheets: {exc}"
-
-    if resp.status_code != 200:
-        logger.warning("Sheets read returned status %s: %s", resp.status_code, resp.text[:2000])
-        return [], _extract_error_message(resp)
-
-    try:
-        values = resp.json().get("values") or []
-    except ValueError:
-        return [], "Invalid response while reading Google Sheets."
-
-    if not values:
-        return [], None
-    header_row = [str(c) for c in values[0]]
-    data_rows = [[str(c) for c in row] for row in values[1:]]
-    if limit > 0 and len(data_rows) > limit:
-        data_rows = data_rows[-limit:]
-    return [header_row, *data_rows], None
 
 
 async def read_reflections_via_webhook(

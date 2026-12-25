@@ -104,6 +104,7 @@ class TrendStats:
     symptoms_30d: list[tuple[str, int]] = field(default_factory=list)
     med_changes: list[dict[str, str]] = field(default_factory=list)
     notable_days: list[str] = field(default_factory=list)
+    entries_30d_rows: list[dict[str, str]] = field(default_factory=list, repr=False, compare=False)
 
     def to_snapshot_dict(self) -> dict[str, Any]:
         return {
@@ -137,24 +138,54 @@ class LLMResult:
     error: str | None = None
 
 
-def parse_sheet_rows(raw_rows: list[list[Any]]) -> list[dict[str, str]]:
+def parse_sheet_rows(
+    raw_rows: list[list[Any]],
+    min_date: str | None = None,
+    max_date: str | None = None,
+) -> list[dict[str, str]]:
     if not raw_rows or len(raw_rows) < 2:
         return []
     headers = [str(h).strip().lower() for h in raw_rows[0]]
     key_map: list[str | None] = [HEADER_TO_KEY.get(h) for h in headers]
 
-    by_date: dict[str, dict[str, str]] = {}
-    for row in raw_rows[1:]:
-        entry: dict[str, str] = {}
-        for idx, key in enumerate(key_map):
-            if not key or idx >= len(row):
-                continue
-            entry[key] = str(row[idx]).strip()
-        date_str = entry.get("date", "")
-        if _DATE_RE.match(date_str):
-            by_date[date_str] = entry
+    date_idx: int | None = None
+    mapped_cols: list[tuple[int, str]] = []
+    for idx, key in enumerate(key_map):
+        if key is None:
+            continue
+        mapped_cols.append((idx, key))
+        if key == "date":
+            date_idx = idx
+    if date_idx is None:
+        return []
 
-    return [by_date[d] for d in sorted(by_date.keys())]
+    by_date: dict[str, dict[str, str]] = {}
+    date_match = _DATE_RE.match
+    for row in raw_rows[1:]:
+        row_len = len(row)
+        if date_idx >= row_len:
+            continue
+        raw_date = row[date_idx]
+        date_str = raw_date.strip() if isinstance(raw_date, str) else str(raw_date).strip()
+        if len(date_str) != 10:
+            continue
+        if min_date is not None and date_str < min_date:
+            continue
+        if max_date is not None and date_str > max_date:
+            continue
+        if not date_match(date_str):
+            continue
+
+        entry: dict[str, str] = {}
+        for idx, key in mapped_cols:
+            if idx >= row_len:
+                continue
+            val = row[idx]
+            entry[key] = val.strip() if isinstance(val, str) else str(val).strip()
+        entry["date"] = date_str
+        by_date[date_str] = entry
+
+    return [by_date[d] for d in sorted(by_date)]
 
 
 def _to_float(raw: str | None) -> float | None:
@@ -268,42 +299,79 @@ def build_sparkline_svg(
     return "".join(parts)
 
 
+_NOTABLE_SPEC: dict[str, tuple[str, str]] = {
+    "anxiety": ("Highest Anxiety", "max"),
+    "outlook": ("Lowest Outlook", "min"),
+    "hours_slept": ("Shortest Sleep", "min"),
+    "hrv_ms": ("Lowest HRV", "min"),
+}
+_NOTABLE_ORDER: tuple[str, ...] = ("anxiety", "outlook", "hours_slept", "hrv_ms")
+
+
 def compute_trend_stats(
     entries: list[dict[str, str]],
     today: date | None = None,
+    include_sparklines: bool = True,
 ) -> TrendStats:
     ref_date = today or date.today()
     cutoff_30 = ref_date - timedelta(days=29)
     cutoff_7 = ref_date - timedelta(days=6)
+    cutoff_30_str = cutoff_30.isoformat()
+    ref_date_str = ref_date.isoformat()
 
+    parsed_30: list[tuple[date, dict[str, str], bool]] = []
     entries_30: list[dict[str, str]] = []
     entries_7: list[dict[str, str]] = []
-    for e in entries:
-        try:
-            d = date.fromisoformat(e["date"])
-        except (KeyError, ValueError):
-            continue
-        if cutoff_30 <= d <= ref_date:
-            entries_30.append(e)
-            if d >= cutoff_7:
-                entries_7.append(e)
+    med_changes: list[dict[str, str]] = []
+    med_date_set: set[date] = set()
 
-    med_changes = [
-        {"date": e["date"], "change": e["medication_change"]}
-        for e in entries_30
-        if e.get("medication_change", "").strip().lower() not in {"", "none", "n/a", "no", "-"}
-    ]
-    med_date_set = {date.fromisoformat(mc["date"]) for mc in med_changes}
+    for e in entries:
+        d_str = e.get("date", "")
+        if len(d_str) != 10 or d_str < cutoff_30_str or d_str > ref_date_str:
+            continue
+        try:
+            d = date.fromisoformat(d_str)
+        except ValueError:
+            continue
+        is_7d = d >= cutoff_7
+        parsed_30.append((d, e, is_7d))
+        entries_30.append(e)
+        if is_7d:
+            entries_7.append(e)
+        med_val = e.get("medication_change", "")
+        if med_val and med_val.strip().lower() not in {"", "none", "n/a", "no", "-"}:
+            med_changes.append({"date": d_str, "change": med_val})
+            med_date_set.add(d)
 
     metrics: list[MetricStat] = []
+    notable_best: dict[str, tuple[float, dict[str, str]]] = {}
+
     for key, label, unit, decimals in METRIC_DEFS:
-        vals_7 = [v for e in entries_7 if (v := _to_float(e.get(key))) is not None]
-        series_30 = [
-            (date.fromisoformat(e["date"]), v)
-            for e in entries_30
-            if (v := _to_float(e.get(key))) is not None
-        ]
-        vals_30 = [v for _, v in series_30]
+        vals_7: list[float] = []
+        vals_30: list[float] = []
+        series_30: list[tuple[date, float]] = []
+        notable_cfg = _NOTABLE_SPEC.get(key)
+        best_val: float | None = None
+        best_entry: dict[str, str] | None = None
+        find_max = notable_cfg is not None and notable_cfg[1] == "max"
+
+        for d, e, is_7d in parsed_30:
+            v = _to_float(e.get(key))
+            if v is None:
+                continue
+            vals_30.append(v)
+            if include_sparklines:
+                series_30.append((d, v))
+            if is_7d:
+                vals_7.append(v)
+            if notable_cfg is not None:
+                if best_val is None or (v > best_val if find_max else v < best_val):
+                    best_val = v
+                    best_entry = e
+
+        if best_val is not None and best_entry is not None:
+            notable_best[key] = (best_val, best_entry)
+
         if not vals_30 and not vals_7:
             continue
         avg_7 = round(sum(vals_7) / len(vals_7), decimals) if vals_7 else None
@@ -313,12 +381,16 @@ def compute_trend_stats(
             if avg_7 is not None and avg_30 is not None
             else None
         )
-        sparkline = build_sparkline_svg(
-            series=series_30,
-            start_date=cutoff_30,
-            end_date=ref_date,
-            med_dates=med_date_set,
-            label=label,
+        sparkline = (
+            build_sparkline_svg(
+                series=series_30,
+                start_date=cutoff_30,
+                end_date=ref_date,
+                med_dates=med_date_set,
+                label=label,
+            )
+            if include_sparklines
+            else ""
         )
         metrics.append(
             MetricStat(
@@ -338,22 +410,20 @@ def compute_trend_stats(
         )
 
     notable: list[str] = []
-    for key, label, mode in (
-        ("anxiety", "Highest Anxiety", "max"),
-        ("outlook", "Lowest Outlook", "min"),
-        ("hours_slept", "Shortest Sleep", "min"),
-        ("hrv_ms", "Lowest HRV", "min"),
-    ):
-        paired = [(v, e) for e in entries_30 if (v := _to_float(e.get(key))) is not None]
-        if paired:
-            chosen_val, chosen_entry = (
-                max(paired, key=lambda x: x[0]) if mode == "max" else min(paired, key=lambda x: x[0])
-            )
-            note_snip = (chosen_entry.get("notes") or "").replace("\n", " ")[:100]
-            notable.append(f"{label}: {chosen_val:g} on {chosen_entry['date']}" + (f" — \"{note_snip}\"" if note_snip else ""))
+    for key in _NOTABLE_ORDER:
+        found = notable_best.get(key)
+        if found is None:
+            continue
+        chosen_val, chosen_entry = found
+        label = _NOTABLE_SPEC[key][0]
+        note_snip = (chosen_entry.get("notes") or "").replace("\n", " ")[:100]
+        notable.append(
+            f"{label}: {chosen_val:g} on {chosen_entry['date']}"
+            + (f' — "{note_snip}"' if note_snip else "")
+        )
 
     return TrendStats(
-        as_of_date=ref_date.isoformat(),
+        as_of_date=ref_date_str,
         entries_7d=len(entries_7),
         entries_30d=len(entries_30),
         metrics=metrics,
@@ -365,6 +435,7 @@ def compute_trend_stats(
         symptoms_30d=_extract_symptoms(entries_30),
         med_changes=med_changes,
         notable_days=notable,
+        entries_30d_rows=entries_30,
     )
 
 
@@ -418,11 +489,23 @@ def build_insights_prompt(
         for item in stats.notable_days:
             lines.append(f"- {item}")
 
-    ref_date = date.fromisoformat(stats.as_of_date)
-    cutoff_30 = ref_date - timedelta(days=29)
-    recent_rows = [
-        e for e in entries if _DATE_RE.match(e.get("date", "")) and cutoff_30 <= date.fromisoformat(e["date"]) <= ref_date
-    ]
+    if stats.entries_30d_rows:
+        recent_rows = stats.entries_30d_rows
+    elif stats.entries_30d == 0:
+        recent_rows = []
+    else:
+        ref_date = date.fromisoformat(stats.as_of_date)
+        cutoff_30_str = (ref_date - timedelta(days=29)).isoformat()
+        ref_date_str = stats.as_of_date
+        recent_rows = []
+        for e in entries:
+            d_str = e.get("date", "")
+            if len(d_str) == 10 and cutoff_30_str <= d_str <= ref_date_str and _DATE_RE.match(d_str):
+                try:
+                    date.fromisoformat(d_str)
+                except ValueError:
+                    continue
+                recent_rows.append(e)
     lines.append("")
     lines.append("### Daily Log Entries (last 30d)")
     for e in recent_rows:

@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import json
 import os
 import re
 import secrets
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, List, Optional
 
@@ -740,6 +741,9 @@ async def submit(
             row_values,
         )
 
+    if sheets_saved:
+        clear_recent_rows_cache()
+
     return templates.TemplateResponse(
         request=request,
         name="success.html",
@@ -756,18 +760,71 @@ async def submit(
     )
 
 
-async def _load_recent_rows(session: dict[str, Any]) -> tuple[list[list[str]], Optional[str]]:
+_RECENT_ROWS_CACHE_TTL_SECONDS = 60.0
+_RECENT_ROWS_CACHE_MAX_ENTRIES = 16
+_RECENT_ROWS_CACHE: dict[tuple[Any, ...], tuple[float, list[list[str]]]] = {}
+
+
+def clear_recent_rows_cache() -> None:
+    _RECENT_ROWS_CACHE.clear()
+
+
+def _recent_rows_cache_key(session: dict[str, Any], limit: int) -> tuple[Any, ...]:
+    sid, name = sheets._get_sheet_config()
+    webhook_url = os.getenv("SHEETS_WEBHOOK_URL", "").strip()
+    webhook_secret = os.getenv("SHEETS_WEBHOOK_SECRET", "")
+    token = str(session.get("sheets_access_token") or "")
+    token_fp = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16] if token else ""
+    return (
+        session.get("mode", "oauth"),
+        sid,
+        name,
+        limit,
+        webhook_url,
+        webhook_secret,
+        token_fp,
+        sheets.read_reflections_via_webhook,
+        sheets.read_reflections,
+    )
+
+
+async def _load_recent_rows(
+    session: dict[str, Any],
+    limit: int = 60,
+    bypass_cache: bool = False,
+) -> tuple[list[list[str]], Optional[str]]:
+    cache_key = _recent_rows_cache_key(session, limit)
+    now = time.monotonic()
+    if not bypass_cache:
+        cached = _RECENT_ROWS_CACHE.get(cache_key)
+        if cached is not None:
+            cached_at, cached_rows = cached
+            if now - cached_at <= _RECENT_ROWS_CACHE_TTL_SECONDS:
+                return list(cached_rows), None
+            _RECENT_ROWS_CACHE.pop(cache_key, None)
+
+    rows: list[list[str]]
+    err: Optional[str]
     if session.get("mode") == "bridge" or (
         not session.get("sheets_access_token") and sheets.is_webhook_configured()
     ):
-        return await sheets.read_reflections_via_webhook(limit=60)
-    if sheets.is_webhook_configured():
-        rows, err = await sheets.read_reflections_via_webhook(limit=60)
-        if not err:
-            return rows, None
-    if session.get("sheets_access_token"):
-        return await sheets.read_reflections(session["sheets_access_token"], limit=60)
-    return [], "Neither SHEETS_WEBHOOK_URL nor a Google Sheets token is available."
+        rows, err = await sheets.read_reflections_via_webhook(limit=limit)
+    elif sheets.is_webhook_configured():
+        rows, err = await sheets.read_reflections_via_webhook(limit=limit)
+        if err and session.get("sheets_access_token"):
+            rows, err = await sheets.read_reflections(session["sheets_access_token"], limit=limit)
+    elif session.get("sheets_access_token"):
+        rows, err = await sheets.read_reflections(session["sheets_access_token"], limit=limit)
+    else:
+        return [], "Neither SHEETS_WEBHOOK_URL nor a Google Sheets token is available."
+
+    if err is None:
+        if cache_key not in _RECENT_ROWS_CACHE and len(_RECENT_ROWS_CACHE) >= _RECENT_ROWS_CACHE_MAX_ENTRIES:
+            oldest_key = min(_RECENT_ROWS_CACHE, key=lambda k: _RECENT_ROWS_CACHE[k][0])
+            _RECENT_ROWS_CACHE.pop(oldest_key, None)
+        _RECENT_ROWS_CACHE[cache_key] = (now, rows)
+        return list(rows), None
+    return rows, err
 
 
 @app.get("/insights", response_class=HTMLResponse)
@@ -776,8 +833,10 @@ async def insights_page(
     session: dict[str, Any] = Depends(auth.get_valid_session),
 ) -> HTMLResponse:
     today, _tz = health.get_local_date()
+    cutoff_30_str = (today - timedelta(days=29)).isoformat()
+    today_str = today.isoformat()
     raw_rows, load_error = await _load_recent_rows(session)
-    entries = insights.parse_sheet_rows(raw_rows)
+    entries = insights.parse_sheet_rows(raw_rows, min_date=cutoff_30_str, max_date=today_str)
     stats = insights.compute_trend_stats(entries, today=today)
 
     return templates.TemplateResponse(
@@ -818,8 +877,10 @@ async def insights_generate(
         )
 
     today, _tz = health.get_local_date()
+    cutoff_30_str = (today - timedelta(days=29)).isoformat()
+    today_str = today.isoformat()
     raw_rows, load_error = await _load_recent_rows(session)
-    entries = insights.parse_sheet_rows(raw_rows)
+    entries = insights.parse_sheet_rows(raw_rows, min_date=cutoff_30_str, max_date=today_str)
     stats = insights.compute_trend_stats(entries, today=today)
 
     summary_html = ""
@@ -906,8 +967,10 @@ async def weekly_digest(request: Request) -> JSONResponse:
         return JSONResponse({"ok": False, "error": read_err}, status_code=502)
 
     today, _tz = health.get_local_date()
-    entries = insights.parse_sheet_rows(raw_rows)
-    stats = insights.compute_trend_stats(entries, today=today)
+    cutoff_30_str = (today - timedelta(days=29)).isoformat()
+    today_str = today.isoformat()
+    entries = insights.parse_sheet_rows(raw_rows, min_date=cutoff_30_str, max_date=today_str)
+    stats = insights.compute_trend_stats(entries, today=today, include_sparklines=False)
     sys_prompt, usr_prompt = insights.build_insights_prompt(stats, entries)
     llm_res = await insights.generate_llm_summary(sys_prompt, usr_prompt)
     if llm_res.error:

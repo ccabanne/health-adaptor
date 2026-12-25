@@ -272,3 +272,335 @@ def test_ensure_headers_inserts_row_above_existing_data():
         ]
     }
     assert written_body == {"values": [sheets.SHEET_HEADERS]}
+
+
+def _make_sample_sheet_rows(count: int) -> list[list[str]]:
+    from datetime import date, timedelta
+
+    start = date(2026, 12, 24) - timedelta(days=count - 1)
+    rows: list[list[str]] = [list(sheets.SHEET_HEADERS)]
+    for i in range(count):
+        d_str = (start + timedelta(days=i)).isoformat()
+        rows.append([d_str, "23:00", "07:00", "7.5", "45.0"] + [""] * 18)
+    return rows
+
+
+def test_read_reflections_bounded_tail_large_sheet_cold_and_warm():
+    sheets.clear_row_count_hints()
+    all_rows = _make_sample_sheet_rows(500)
+    seen_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.raw_path.decode("utf-8")
+        seen_paths.append(path)
+        if "/values" not in path:
+            return httpx.Response(
+                200,
+                json={
+                    "sheets": [
+                        {
+                            "properties": {
+                                "title": "Reflections",
+                                "gridProperties": {"rowCount": len(all_rows)},
+                            }
+                        }
+                    ]
+                },
+            )
+        if "/values:batchGet" in path:
+            ranges = request.url.params.get_list("ranges")
+            assert ranges == ["'Reflections'!A1:W1", "'Reflections'!A432:W"]
+            return httpx.Response(
+                200,
+                json={
+                    "valueRanges": [
+                        {"values": [all_rows[0]]},
+                        {"values": all_rows[431:]},
+                    ]
+                },
+            )
+        raise AssertionError(f"Unexpected full-sheet request: {path}")
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            rows1, err1 = await sheets.read_reflections(
+                "tok", limit=60, spreadsheet_id="sid_large", sheet_name="Reflections", client=client
+            )
+            rows2, err2 = await sheets.read_reflections(
+                "tok", limit=60, spreadsheet_id="sid_large", sheet_name="Reflections", client=client
+            )
+            return rows1, err1, rows2, err2
+
+    rows1, err1, rows2, err2 = asyncio.run(_run())
+    assert err1 is None and err2 is None
+    assert len(rows1) == 61 and len(rows2) == 61
+    assert rows1[0] == sheets.SHEET_HEADERS
+    assert rows1[1][0] == all_rows[-60][0]
+    assert rows1[-1][0] == all_rows[-1][0]
+    assert rows1 == rows2
+    # Cold call: metadata + batchGet (2 reqs); Warm call: batchGet only (1 req) -> total 3
+    assert len(seen_paths) == 3
+    assert "/values:batchGet" in seen_paths[1]
+    assert "/values:batchGet" in seen_paths[2]
+
+
+def test_read_reflections_uses_append_updated_range_hint_for_zero_metadata_read():
+    sheets.clear_row_count_hints()
+    all_rows = _make_sample_sheet_rows(500)
+    seen_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.raw_path.decode("utf-8")
+        seen_paths.append(f"{request.method} {path}")
+        if request.method == "POST" and ":append" in path:
+            return httpx.Response(
+                200,
+                json={"updates": {"updatedRows": 1, "updatedRange": "'Reflections'!A501:W501"}},
+            )
+        if "/values:batchGet" in path:
+            return httpx.Response(
+                200,
+                json={
+                    "valueRanges": [
+                        {"values": [all_rows[0]]},
+                        {"values": all_rows[431:]},
+                    ]
+                },
+            )
+        raise AssertionError(f"Unexpected request (metadata should be skipped): {path}")
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            ok, err = await sheets.append_reflection(
+                "tok", all_rows[-1], spreadsheet_id="sid_append_hint", sheet_name="Reflections", client=client
+            )
+            assert ok is True and err is None
+            return await sheets.read_reflections(
+                "tok", limit=60, spreadsheet_id="sid_append_hint", sheet_name="Reflections", client=client
+            )
+
+    rows, err = asyncio.run(_run())
+    assert err is None
+    assert len(rows) == 61
+    assert len(seen_paths) == 2
+    assert ":append" in seen_paths[0]
+    assert "/values:batchGet" in seen_paths[1]
+
+
+def test_read_reflections_trailing_blank_rows_probes_col_a_and_learns_true_row_count():
+    sheets.clear_row_count_hints()
+    all_rows = _make_sample_sheet_rows(15)  # 16 total rows including header in a 1000-row grid
+    seen_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.raw_path.decode("utf-8")
+        seen_paths.append(path)
+        if "/values" not in path:
+            return httpx.Response(
+                200,
+                json={
+                    "sheets": [
+                        {"properties": {"title": "Reflections", "gridProperties": {"rowCount": 1000}}}
+                    ]
+                },
+            )
+        if "/values:batchGet" in path:
+            # Rows 931..1000 are empty
+            return httpx.Response(
+                200,
+                json={"valueRanges": [{"values": [all_rows[0]]}, {}]},
+            )
+        if "A%3AA" in path:
+            return httpx.Response(200, json={"values": [[r[0]] for r in all_rows]})
+        if "A2%3AW16" in path:
+            return httpx.Response(200, json={"values": all_rows[1:]})
+        if "A%3AW" in path:
+            return httpx.Response(200, json={"values": all_rows})
+        return httpx.Response(404)
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            r1, e1 = await sheets.read_reflections(
+                "tok", limit=60, spreadsheet_id="sid_blanks", sheet_name="Reflections", client=client
+            )
+            r2, e2 = await sheets.read_reflections(
+                "tok", limit=60, spreadsheet_id="sid_blanks", sheet_name="Reflections", client=client
+            )
+            return r1, e1, r2, e2
+
+    r1, e1, r2, e2 = asyncio.run(_run())
+    assert e1 is None and e2 is None
+    assert len(r1) == 16 and r1 == all_rows
+    assert r2 == all_rows
+    # Second call learned hint=16 <= threshold so it goes straight to A:W in 1 RTT
+    assert "A%3AW" in seen_paths[-1]
+
+
+def test_read_reflections_partial_tail_widens_window_and_external_append_advances_hint():
+    sheets.clear_row_count_hints()
+    all_rows = _make_sample_sheet_rows(470)  # 471 rows total, grid says 500
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.raw_path.decode("utf-8")
+        if "/values" not in path:
+            return httpx.Response(
+                200,
+                json={
+                    "sheets": [
+                        {"properties": {"title": "Reflections", "gridProperties": {"rowCount": 500}}}
+                    ]
+                },
+            )
+        if "/values:batchGet" in path:
+            ranges = request.url.params.get_list("ranges")
+            start_row = int(ranges[1].split("!A", 1)[1].split(":", 1)[0])
+            return httpx.Response(
+                200,
+                json={
+                    "valueRanges": [
+                        {"values": [all_rows[0]]},
+                        {"values": all_rows[start_row - 1 :]},
+                    ]
+                },
+            )
+        if "A402%3AW430" in path:
+            return httpx.Response(200, json={"values": all_rows[401:430]})
+        return httpx.Response(404)
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            r1, e1 = await sheets.read_reflections(
+                "tok", limit=60, spreadsheet_id="sid_partial", sheet_name="Reflections", client=client
+            )
+            # Simulate 3 externally appended rows
+            all_rows.extend(
+                [
+                    ["2026-12-25", "23:00", "07:00", "7.8", "46.0"] + [""] * 18,
+                    ["2026-12-26", "23:00", "07:00", "7.9", "47.0"] + [""] * 18,
+                    ["2026-12-27", "23:00", "07:00", "8.0", "48.0"] + [""] * 18,
+                ]
+            )
+            r2, e2 = await sheets.read_reflections(
+                "tok", limit=60, spreadsheet_id="sid_partial", sheet_name="Reflections", client=client
+            )
+            return r1, e1, r2, e2
+
+    r1, e1, r2, e2 = asyncio.run(_run())
+    assert e1 is None and e2 is None
+    assert len(r1) == 61
+    assert r1[-1][0] == "2026-12-24"
+    assert len(r2) == 61
+    assert r2[-1][0] == "2026-12-27"
+    assert sheets._get_row_count_hint("sid_partial", "Reflections") == 474
+
+
+def test_read_reflections_slices_before_stringifying_and_handles_stale_400_fallback():
+    sheets.clear_row_count_hints()
+
+    class _NeverStringify:
+        def __str__(self) -> str:
+            raise AssertionError("Row outside [-limit:] must never be stringified")
+
+    header = ["Date", "Notes"]
+    data = [[_NeverStringify(), _NeverStringify()] for _ in range(100)] + [
+        ["2026-12-23", "ok1"],
+        ["2026-12-24", "ok2"],
+    ]
+    sliced = sheets._slice_and_stringify_rows(header, data, limit=2)
+    assert sliced == [["Date", "Notes"], ["2026-12-23", "ok1"], ["2026-12-24", "ok2"]]
+
+    # Simulate stale hint > actual grid rows causing 400 on batchGet -> falls back cleanly to A:W
+    sheets._record_row_count_hint("sid_stale", "Reflections", 9999)
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.raw_path.decode("utf-8")
+        calls.append(path)
+        if "/values:batchGet" in path:
+            return httpx.Response(400, json={"error": {"message": "Range exceeds grid limits"}})
+        if "A%3AW" in path:
+            return httpx.Response(
+                200,
+                json={"values": [header, ["2026-12-23", "ok1"], ["2026-12-24", "ok2"]]},
+            )
+        return httpx.Response(404)
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await sheets.read_reflections(
+                "tok", limit=60, spreadsheet_id="sid_stale", sheet_name="Reflections", client=client
+            )
+
+    rows, err = asyncio.run(_run())
+    assert err is None
+    assert rows == [header, ["2026-12-23", "ok1"], ["2026-12-24", "ok2"]]
+    assert any("/values:batchGet" in p for p in calls)
+    assert any("A%3AW" in p for p in calls)
+
+
+def test_check_already_logged_bounded_tail_and_historical_fallback():
+    sheets.clear_row_count_hints()
+    all_rows = _make_sample_sheet_rows(300)
+    sheets._record_row_count_hint("sid_chk", "Reflections", len(all_rows))
+    seen_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.raw_path.decode("utf-8")
+        seen_paths.append(path)
+        if "A%3AA" in path:
+            return httpx.Response(200, json={"values": [[r[0]] for r in all_rows]})
+        if "!A" in path:
+            start_row = int(path.split("!A", 1)[1].split("%3AA", 1)[0])
+            return httpx.Response(200, json={"values": [[r[0]] for r in all_rows[start_row - 1 :]]})
+        return httpx.Response(404)
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            hit_today = await sheets.check_already_logged(
+                "tok", "2026-12-24", spreadsheet_id="sid_chk", sheet_name="Reflections", client=client
+            )
+            miss_tomorrow = await sheets.check_already_logged(
+                "tok", "2026-12-25", spreadsheet_id="sid_chk", sheet_name="Reflections", client=client
+            )
+            old_date = all_rows[10][0]
+            hit_old = await sheets.check_already_logged(
+                "tok", old_date, spreadsheet_id="sid_chk", sheet_name="Reflections", client=client
+            )
+            return hit_today, miss_tomorrow, hit_old
+
+    hit_today, miss_tomorrow, hit_old = asyncio.run(_run())
+    assert hit_today == (True, None)
+    assert miss_tomorrow == (False, None)
+    assert hit_old == (True, None)
+    # First two checks used bounded tail only (never A:A); historical date fell back to A:A
+    assert "A%3AA" not in seen_paths[0]
+    assert "A%3AA" not in seen_paths[1]
+    assert "A%3AA" in seen_paths[-1]
+
+
+def test_check_already_logged_corrupt_non_json_and_network_errors():
+    sheets.clear_row_count_hints()
+
+    async def _run_corrupt():
+        transport = httpx.MockTransport(lambda req: httpx.Response(200, text="<html>Proxy Error</html>"))
+        async with httpx.AsyncClient(transport=transport) as client:
+            return await sheets.check_already_logged(
+                "tok", "2026-12-24", spreadsheet_id="sid_bad", client=client
+            )
+
+    found, err = asyncio.run(_run_corrupt())
+    assert found is False
+    assert err == "Invalid response while checking Google Sheets."
+
+    async def _run_timeout():
+        def timeout_handler(req: httpx.Request) -> httpx.Response:
+            raise httpx.ReadTimeout("Timed out", request=req)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(timeout_handler)) as client:
+            r1 = await sheets.read_reflections("tok", limit=60, spreadsheet_id="sid_to", client=client)
+            r2 = await sheets.check_already_logged("tok", "2026-12-24", spreadsheet_id="sid_to", client=client)
+            return r1, r2
+
+    (rows, read_err), (chk_found, chk_err) = asyncio.run(_run_timeout())
+    assert rows == [] and read_err is not None and "Network error" in read_err
+    assert chk_found is False and chk_err is not None
