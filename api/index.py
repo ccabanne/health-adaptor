@@ -956,15 +956,48 @@ async def weekly_digest(request: Request) -> JSONResponse:
     if not token or not hmac.compare_digest(expected_secret, token):
         return JSONResponse({"ok": False, "error": "Unauthorized"}, status_code=401)
 
-    if not sheets.is_webhook_configured():
+    payload: dict[str, Any] = {}
+    raw_body = await request.body()
+    if raw_body and raw_body.strip():
+        try:
+            parsed_body = json.loads(raw_body)
+        except ValueError:
+            return JSONResponse(
+                {"ok": False, "error": "Invalid JSON request body."},
+                status_code=400,
+            )
+        if not isinstance(parsed_body, dict):
+            return JSONResponse(
+                {"ok": False, "error": "Request body must be a JSON object."},
+                status_code=400,
+            )
+        payload = parsed_body
+
+    has_inline_rows = "rows" in payload
+    if has_inline_rows and not isinstance(payload["rows"], list):
+        return JSONResponse(
+            {"ok": False, "error": "'rows' must be a list of rows."},
+            status_code=400,
+        )
+    local_delivery = bool(payload.get("local_delivery", False))
+
+    needs_webhook = (not has_inline_rows) or (not local_delivery)
+    if needs_webhook and not sheets.is_webhook_configured():
         return JSONResponse(
             {"ok": False, "error": "SHEETS_WEBHOOK_URL is not configured."},
             status_code=500,
         )
 
-    raw_rows, read_err = await sheets.read_reflections_via_webhook(limit=60)
-    if read_err:
-        return JSONResponse({"ok": False, "error": read_err}, status_code=502)
+    if has_inline_rows:
+        raw_rows: list[list[str]] = [
+            [str(cell) if cell is not None else "" for cell in row]
+            for row in payload["rows"]
+            if isinstance(row, list)
+        ]
+    else:
+        raw_rows, read_err = await sheets.read_reflections_via_webhook(limit=60)
+        if read_err:
+            return JSONResponse({"ok": False, "error": read_err}, status_code=502)
 
     today, _tz = health.get_local_date()
     cutoff_30_str = (today - timedelta(days=29)).isoformat()
@@ -984,12 +1017,7 @@ async def weekly_digest(request: Request) -> JSONResponse:
     )
 
     to_email = os.getenv("ALLOWED_EMAIL", "").strip()
-    email_sent, email_err = (
-        await sheets.send_digest_email_via_webhook(to_email, subject, body_text, body_html)
-        if to_email
-        else (False, "ALLOWED_EMAIL is not configured.")
-    )
-
+    digest_sheet_name = os.getenv("DIGEST_SHEET_NAME", "Digests").strip() or "Digests"
     digest_row = [
         stats.as_of_date,
         "weekly_sunday",
@@ -998,7 +1026,50 @@ async def weekly_digest(request: Request) -> JSONResponse:
         llm_res.text,
         json.dumps(stats.to_snapshot_dict(), separators=(",", ":")),
     ]
-    digest_saved, digest_err = await sheets.append_digest_via_webhook(digest_row)
+
+    if local_delivery:
+        return JSONResponse(
+            {
+                "ok": True,
+                "status": "ok",
+                "local_delivery": True,
+                "as_of_date": stats.as_of_date,
+                "entries_7d": stats.entries_7d,
+                "entries_30d": stats.entries_30d,
+                "model": model_label,
+                "to": to_email,
+                "subject": subject,
+                "body_text": body_text,
+                "body_html": body_html,
+                "digest_row": digest_row,
+                "digest_sheet_name": digest_sheet_name,
+                "digest_headers": sheets.DIGEST_HEADERS,
+            },
+            status_code=200,
+        )
+
+    async def _send_email() -> tuple[bool, Optional[str]]:
+        if not to_email:
+            return False, "ALLOWED_EMAIL is not configured."
+        return await sheets.send_digest_email_via_webhook(
+            to_email, subject, body_text, body_html
+        )
+
+    email_outcome, digest_outcome = await asyncio.gather(
+        _send_email(),
+        sheets.append_digest_via_webhook(digest_row),
+        return_exceptions=True,
+    )
+
+    if isinstance(email_outcome, BaseException):
+        email_sent, email_err = False, f"Email webhook error: {email_outcome}"
+    else:
+        email_sent, email_err = email_outcome
+
+    if isinstance(digest_outcome, BaseException):
+        digest_saved, digest_err = False, f"Archive webhook error: {digest_outcome}"
+    else:
+        digest_saved, digest_err = digest_outcome
 
     return JSONResponse(
         {

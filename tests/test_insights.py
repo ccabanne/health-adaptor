@@ -485,3 +485,230 @@ def test_weekly_digest_skips_sparklines_on_large_history(monkeypatch):
     )
     assert r_ok.status_code == 200
     assert seen_include_sparklines == [False]
+
+
+def test_weekly_digest_push_pull_mode_skips_all_webhooks(monkeypatch):
+    client, _csrf = _setup_env(monkeypatch)
+    # Push-pull mode with inline rows + local_delivery should work even without SHEETS_WEBHOOK_URL!
+    monkeypatch.delenv("SHEETS_WEBHOOK_URL", raising=False)
+
+    async def fail_webhook(*args, **kwargs):
+        raise AssertionError("Webhook should not be called in push-pull local_delivery mode")
+
+    async def fake_llm(sys_prompt, usr_prompt, **kwargs):
+        return insights.LLMResult(
+            text="## 7-Day Snapshot vs. 30-Day Baseline\n- Push-pull digest OK.",
+            provider="gemini",
+            model="gemini-flash-latest",
+        )
+
+    monkeypatch.setattr(index.sheets, "read_reflections_via_webhook", fail_webhook)
+    monkeypatch.setattr(index.sheets, "send_digest_email_via_webhook", fail_webhook)
+    monkeypatch.setattr(index.sheets, "append_digest_via_webhook", fail_webhook)
+    monkeypatch.setattr(index.insights, "generate_llm_summary", fake_llm)
+
+    resp = client.post(
+        "/api/digest/weekly",
+        headers={"Authorization": "Bearer cron-secret-xyz"},
+        json={"rows": SAMPLE_ROWS, "local_delivery": True},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["status"] == "ok"
+    assert body["local_delivery"] is True
+    assert body["to"] == "owner@gmail.com"
+    assert "Weekly Digest" in body["subject"]
+    assert "Push-pull digest OK." in body["body_text"]
+    assert "Push-pull digest OK." in body["body_html"]
+    assert body["digest_sheet_name"] == "Digests"
+    assert body["digest_headers"] == sheets.DIGEST_HEADERS
+    assert len(body["digest_row"]) == len(sheets.DIGEST_HEADERS)
+    assert body["digest_row"][1] == "weekly_sunday"
+    assert body["digest_row"][2] == "gemini/gemini-flash-latest"
+    assert body["model"] == "gemini/gemini-flash-latest"
+
+
+def test_weekly_digest_inline_rows_without_local_delivery_skips_read_boomerang(monkeypatch):
+    client, _csrf = _setup_env(monkeypatch)
+    emails_sent: list[dict] = []
+    digests_saved: list[list] = []
+
+    async def fail_read(*args, **kwargs):
+        raise AssertionError("read_reflections_via_webhook should be skipped when rows are inline")
+
+    async def fake_llm(sys_prompt, usr_prompt, **kwargs):
+        return insights.LLMResult(
+            text="## 7-Day Snapshot vs. 30-Day Baseline\n- Inline rows OK.",
+            provider="gemini",
+            model="gemini-flash-latest",
+        )
+
+    async def fake_email(to_email, subject, body_text, body_html="", **kwargs):
+        emails_sent.append({"to": to_email, "subject": subject})
+        return True, None
+
+    async def fake_archive(row_values, **kwargs):
+        digests_saved.append(row_values)
+        return True, None
+
+    monkeypatch.setattr(index.sheets, "read_reflections_via_webhook", fail_read)
+    monkeypatch.setattr(index.insights, "generate_llm_summary", fake_llm)
+    monkeypatch.setattr(index.sheets, "send_digest_email_via_webhook", fake_email)
+    monkeypatch.setattr(index.sheets, "append_digest_via_webhook", fake_archive)
+
+    resp = client.post(
+        "/api/digest/weekly",
+        headers={"Authorization": "Bearer cron-secret-xyz"},
+        json={"rows": SAMPLE_ROWS},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["email_sent"] is True
+    assert body["digest_archived"] is True
+    assert len(emails_sent) == 1
+    assert len(digests_saved) == 1
+
+
+def test_weekly_digest_legacy_parallel_and_failure_isolation(monkeypatch):
+    client, _csrf = _setup_env(monkeypatch)
+
+    async def fake_read(limit=60, **kwargs):
+        return SAMPLE_ROWS, None
+
+    async def fake_llm(sys_prompt, usr_prompt, **kwargs):
+        return insights.LLMResult(
+            text="## 7-Day Snapshot vs. 30-Day Baseline\n- Parallel test.",
+            provider="gemini",
+            model="gemini-flash-latest",
+        )
+
+    # 1. Verify email + archive execute concurrently (both enter before either finishes)
+    entered: list[str] = []
+    state: dict = {"event": None}
+
+    async def _barrier(label: str) -> None:
+        if state["event"] is None:
+            state["event"] = asyncio.Event()
+        entered.append(label)
+        if len(entered) == 2:
+            state["event"].set()
+        await asyncio.wait_for(state["event"].wait(), timeout=2.0)
+
+    async def concurrent_email(to_email, subject, body_text, body_html="", **kwargs):
+        await _barrier("email")
+        return True, None
+
+    async def concurrent_archive(row_values, **kwargs):
+        await _barrier("archive")
+        return True, None
+
+    monkeypatch.setattr(index.sheets, "read_reflections_via_webhook", fake_read)
+    monkeypatch.setattr(index.insights, "generate_llm_summary", fake_llm)
+    monkeypatch.setattr(index.sheets, "send_digest_email_via_webhook", concurrent_email)
+    monkeypatch.setattr(index.sheets, "append_digest_via_webhook", concurrent_archive)
+
+    r_par = client.post(
+        "/api/digest/weekly",
+        headers={"Authorization": "Bearer cron-secret-xyz"},
+        json={},
+    )
+    assert r_par.status_code == 200
+    assert set(entered) == {"email", "archive"}
+
+    # 2. Email raises unexpected exception -> archive STILL succeeds (HTTP 207)
+    archived_rows: list[list] = []
+
+    async def crashing_email(*args, **kwargs):
+        raise RuntimeError("Simulated connection reset")
+
+    async def ok_archive(row_values, **kwargs):
+        archived_rows.append(row_values)
+        return True, None
+
+    monkeypatch.setattr(index.sheets, "send_digest_email_via_webhook", crashing_email)
+    monkeypatch.setattr(index.sheets, "append_digest_via_webhook", ok_archive)
+
+    r_iso = client.post(
+        "/api/digest/weekly",
+        headers={"Authorization": "Bearer cron-secret-xyz"},
+    )
+    assert r_iso.status_code == 207
+    iso_body = r_iso.json()
+    assert iso_body["ok"] is True
+    assert iso_body["email_sent"] is False
+    assert "Simulated connection reset" in (iso_body["email_error"] or "")
+    assert iso_body["digest_archived"] is True
+    assert iso_body["digest_error"] is None
+    assert len(archived_rows) == 1
+
+    # 3. Archive returns failure -> email STILL succeeds (HTTP 207)
+    async def ok_email(*args, **kwargs):
+        return True, None
+
+    async def failing_archive(*args, **kwargs):
+        return False, "Sheets quota exceeded"
+
+    monkeypatch.setattr(index.sheets, "send_digest_email_via_webhook", ok_email)
+    monkeypatch.setattr(index.sheets, "append_digest_via_webhook", failing_archive)
+
+    r_rev = client.post(
+        "/api/digest/weekly",
+        headers={"Authorization": "Bearer cron-secret-xyz"},
+    )
+    assert r_rev.status_code == 207
+    rev_body = r_rev.json()
+    assert rev_body["ok"] is True
+    assert rev_body["email_sent"] is True
+    assert rev_body["digest_archived"] is False
+    assert rev_body["digest_error"] == "Sheets quota exceeded"
+
+
+def test_weekly_digest_auth_and_payload_validation(monkeypatch):
+    client, _csrf = _setup_env(monkeypatch)
+    llm_called = False
+
+    async def fail_llm(*args, **kwargs):
+        nonlocal llm_called
+        llm_called = True
+        raise AssertionError("LLM should not run on unauthorized or invalid payloads")
+
+    monkeypatch.setattr(index.insights, "generate_llm_summary", fail_llm)
+
+    # Unauthorized even with inline push-pull body
+    r_unauth = client.post(
+        "/api/digest/weekly",
+        headers={"Authorization": "Bearer wrong-secret"},
+        json={"rows": SAMPLE_ROWS, "local_delivery": True},
+    )
+    assert r_unauth.status_code == 401
+    assert llm_called is False
+
+    # Invalid JSON body
+    r_bad_json = client.post(
+        "/api/digest/weekly",
+        headers={
+            "Authorization": "Bearer cron-secret-xyz",
+            "Content-Type": "application/json",
+        },
+        content="{not-json",
+    )
+    assert r_bad_json.status_code == 400
+
+    # Non-object JSON body
+    r_list = client.post(
+        "/api/digest/weekly",
+        headers={"Authorization": "Bearer cron-secret-xyz"},
+        json=[1, 2, 3],
+    )
+    assert r_list.status_code == 400
+
+    # Non-list rows field
+    r_bad_rows = client.post(
+        "/api/digest/weekly",
+        headers={"Authorization": "Bearer cron-secret-xyz"},
+        json={"rows": "not-a-list", "local_delivery": True},
+    )
+    assert r_bad_rows.status_code == 400
+    assert llm_called is False
