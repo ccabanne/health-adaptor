@@ -22,12 +22,17 @@ GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_USERINFO_URL = "https://www.googleapis.com/oauth2/v3/userinfo"
 
-OAUTH_SCOPES = [
+HEALTH_OAUTH_SCOPES = [
+    "openid",
+    "email",
+    "https://www.googleapis.com/auth/googlehealth.sleep.readonly",
+    "https://www.googleapis.com/auth/googlehealth.health_metrics_and_measurements.readonly",
+]
+
+SHEETS_OAUTH_SCOPES = [
     "openid",
     "email",
     "https://www.googleapis.com/auth/spreadsheets",
-    "https://www.googleapis.com/auth/googlehealth.sleep.readonly",
-    "https://www.googleapis.com/auth/googlehealth.health_metrics_and_measurements.readonly",
 ]
 
 SESSION_MAX_AGE_SECONDS = 30 * 24 * 3600
@@ -149,10 +154,11 @@ def build_google_auth_url(
     client_id: str | None = None,
     redirect_uri: str | None = None,
     scopes: list[str] | None = None,
+    login_hint: str | None = None,
 ) -> str:
     cid = client_id if client_id is not None else os.getenv("GOOGLE_CLIENT_ID", "")
     ruri = redirect_uri if redirect_uri is not None else os.getenv("OAUTH_REDIRECT_URI", "")
-    scope_list = scopes if scopes is not None else OAUTH_SCOPES
+    scope_list = scopes if scopes is not None else HEALTH_OAUTH_SCOPES
     params = {
         "client_id": cid,
         "redirect_uri": ruri,
@@ -160,9 +166,10 @@ def build_google_auth_url(
         "scope": " ".join(scope_list),
         "access_type": "offline",
         "prompt": "consent",
-        "include_granted_scopes": "true",
         "state": state,
     }
+    if login_hint:
+        params["login_hint"] = login_hint
     return f"{GOOGLE_AUTH_URL}?{urlencode(params)}"
 
 
@@ -243,7 +250,13 @@ async def get_valid_session(request: Request) -> dict[str, Any]:
     if not session:
         raise AuthRedirectError(clear_cookie=True)
 
-    required_keys = ("email", "access_token", "expires_at")
+    required_keys = (
+        "email",
+        "health_access_token",
+        "health_expires_at",
+        "sheets_access_token",
+        "sheets_expires_at",
+    )
     if not all(session.get(k) for k in required_keys):
         raise AuthRedirectError(clear_cookie=True)
 
@@ -252,26 +265,40 @@ async def get_valid_session(request: Request) -> dict[str, Any]:
         raise AuthRedirectError(clear_cookie=True)
 
     try:
-        expires_at = float(session["expires_at"])
+        health_expires_at = float(session["health_expires_at"])
+        sheets_expires_at = float(session["sheets_expires_at"])
     except (TypeError, ValueError):
         raise AuthRedirectError(clear_cookie=True)
 
     now = time.time()
-    if now >= expires_at - REFRESH_BUFFER_SECONDS:
-        refresh_token = session.get("refresh_token")
-        if not refresh_token:
+    updated_session = dict(session)
+    was_refreshed = False
+
+    if now >= health_expires_at - REFRESH_BUFFER_SECONDS:
+        health_refresh = session.get("health_refresh_token")
+        if not health_refresh:
             raise AuthRedirectError(clear_cookie=True)
-        refreshed = await refresh_access_token(refresh_token)
+        refreshed = await refresh_access_token(health_refresh)
         if not refreshed:
             raise AuthRedirectError(clear_cookie=True)
+        updated_session["health_access_token"] = refreshed["access_token"]
+        updated_session["health_refresh_token"] = refreshed.get("refresh_token", health_refresh)
+        updated_session["health_expires_at"] = int(now + int(refreshed.get("expires_in", 3600)))
+        was_refreshed = True
 
-        updated_session = {
-            "email": session["email"],
-            "access_token": refreshed["access_token"],
-            "refresh_token": refreshed.get("refresh_token", refresh_token),
-            "expires_at": int(now + int(refreshed.get("expires_in", 3600))),
-        }
+    if now >= sheets_expires_at - REFRESH_BUFFER_SECONDS:
+        sheets_refresh = session.get("sheets_refresh_token")
+        if not sheets_refresh:
+            raise AuthRedirectError(clear_cookie=True)
+        refreshed = await refresh_access_token(sheets_refresh)
+        if not refreshed:
+            raise AuthRedirectError(clear_cookie=True)
+        updated_session["sheets_access_token"] = refreshed["access_token"]
+        updated_session["sheets_refresh_token"] = refreshed.get("refresh_token", sheets_refresh)
+        updated_session["sheets_expires_at"] = int(now + int(refreshed.get("expires_in", 3600)))
+        was_refreshed = True
+
+    if was_refreshed:
         request.state.refreshed_session = updated_session
-        return updated_session
 
-    return session
+    return updated_session

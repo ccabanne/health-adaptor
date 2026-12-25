@@ -15,11 +15,15 @@ def _authed_client(monkeypatch) -> tuple[TestClient, str]:
     monkeypatch.setenv("ALLOWED_EMAIL", "owner@gmail.com")
     monkeypatch.setenv("TIMEZONE", "America/Los_Angeles")
 
+    now = int(time.time())
     session_data = {
         "email": "owner@gmail.com",
-        "access_token": "tok-123",
-        "refresh_token": "ref-123",
-        "expires_at": int(time.time()) + 3600,
+        "health_access_token": "health-tok-123",
+        "health_refresh_token": "health-ref-123",
+        "health_expires_at": now + 3600,
+        "sheets_access_token": "sheets-tok-123",
+        "sheets_refresh_token": "sheets-ref-123",
+        "sheets_expires_at": now + 3600,
     }
     client = TestClient(index.app, follow_redirects=False)
     client.cookies.set(auth.COOKIE_NAME, auth.encrypt_session(session_data))
@@ -38,6 +42,7 @@ def test_index_renders_prefilled_biometrics_and_already_logged_banner(monkeypatc
     client, _csrf = _authed_client(monkeypatch)
 
     async def fake_biometrics(access_token, tz_name=None, target_date=None, client=None):
+        assert access_token == "health-tok-123"
         return health.BiometricsResult(
             date_str="2026-12-24",
             bedtime="23:15",
@@ -49,10 +54,16 @@ def test_index_renders_prefilled_biometrics_and_already_logged_banner(monkeypatc
             warnings=[],
         )
 
+    async def fake_ensure_headers(access_token, **kwargs):
+        assert access_token == "sheets-tok-123"
+        return True, None
+
     async def fake_check_logged(access_token, today_str, **kwargs):
+        assert access_token == "sheets-tok-123"
         return True, None
 
     monkeypatch.setattr(index.health, "fetch_biometrics", fake_biometrics)
+    monkeypatch.setattr(index.sheets, "ensure_headers", fake_ensure_headers)
     monkeypatch.setattr(index.sheets, "check_already_logged", fake_check_logged)
 
     resp = client.get("/")
@@ -82,6 +93,7 @@ def test_submit_happy_path_direct_post(monkeypatch):
         )
 
     async def fake_append(access_token, row_values, **kwargs):
+        assert access_token == "sheets-tok-123"
         appended_rows.append(row_values)
         return True, None
 
@@ -143,6 +155,7 @@ def test_submit_fallback_shows_prefill_button(monkeypatch):
         )
 
     async def fake_append(access_token, row_values, **kwargs):
+        assert access_token == "sheets-tok-123"
         appended_rows.append(row_values)
         return True, None
 

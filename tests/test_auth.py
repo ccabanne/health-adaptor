@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import time
 from urllib.parse import parse_qs, urlparse
 
@@ -24,9 +23,12 @@ def test_encrypt_decrypt_round_trip(monkeypatch):
     _setup_env(monkeypatch)
     payload = {
         "email": "owner@gmail.com",
-        "access_token": "acc-123",
-        "refresh_token": "ref-456",
-        "expires_at": int(time.time()) + 3600,
+        "health_access_token": "health-acc-123",
+        "health_refresh_token": "health-ref-456",
+        "health_expires_at": int(time.time()) + 3600,
+        "sheets_access_token": "sheets-acc-123",
+        "sheets_refresh_token": "sheets-ref-456",
+        "sheets_expires_at": int(time.time()) + 3600,
     }
     encrypted = auth.encrypt_session(payload)
     assert encrypted != str(payload)
@@ -56,29 +58,34 @@ def test_is_email_allowed_case_insensitive(monkeypatch):
     assert auth.is_email_allowed("") is False
 
 
-def test_login_redirects_with_offline_consent_and_state(monkeypatch):
+def test_login_requests_health_scopes_only_without_include_granted_scopes(monkeypatch):
     _setup_env(monkeypatch)
     client = TestClient(index.app, follow_redirects=False)
     resp = client.get("/auth/login")
     assert resp.status_code == 302
     assert auth.OAUTH_STATE_COOKIE in resp.cookies
 
+    state = resp.cookies[auth.OAUTH_STATE_COOKIE]
+    assert state.startswith("health:")
+
     parsed = urlparse(resp.headers["location"])
     params = parse_qs(parsed.query)
     assert params["access_type"] == ["offline"]
     assert params["prompt"] == ["consent"]
-    assert params["state"][0] == resp.cookies[auth.OAUTH_STATE_COOKIE]
+    assert "include_granted_scopes" not in params
+    assert params["state"] == [state]
+
     scope = params["scope"][0]
-    assert "spreadsheets" in scope
     assert "googlehealth.sleep.readonly" in scope
     assert "googlehealth.health_metrics_and_measurements.readonly" in scope
+    assert "spreadsheets" not in scope
 
 
 def test_callback_rejects_mismatched_state(monkeypatch):
     _setup_env(monkeypatch)
     client = TestClient(index.app, follow_redirects=False)
-    client.cookies.set(auth.OAUTH_STATE_COOKIE, "expected-state")
-    resp = client.get("/auth/callback?code=abc&state=wrong-state")
+    client.cookies.set(auth.OAUTH_STATE_COOKIE, "health:expected-state")
+    resp = client.get("/auth/callback?code=abc&state=health:wrong-state")
     assert resp.status_code == 400
 
 
@@ -95,17 +102,19 @@ def test_callback_enforces_allowed_email_403(monkeypatch):
     monkeypatch.setattr(auth, "fetch_userinfo", fake_userinfo)
 
     client = TestClient(index.app, follow_redirects=False)
-    client.cookies.set(auth.OAUTH_STATE_COOKIE, "s123")
-    resp = client.get("/auth/callback?code=abc&state=s123")
+    client.cookies.set(auth.OAUTH_STATE_COOKIE, "health:s123")
+    resp = client.get("/auth/callback?code=abc&state=health:s123")
     assert resp.status_code == 403
     assert auth.COOKIE_NAME not in resp.cookies
 
 
-def test_callback_sets_encrypted_cookie_for_allowed_email(monkeypatch):
+def test_callback_two_step_health_then_sheets_oauth(monkeypatch):
     _setup_env(monkeypatch)
 
     async def fake_exchange(code, client=None):
-        return {"access_token": "acc-ok", "refresh_token": "ref-ok", "expires_in": 3600}
+        if code == "health-code":
+            return {"access_token": "h-acc", "refresh_token": "h-ref", "expires_in": 3600}
+        return {"access_token": "s-acc", "refresh_token": "s-ref", "expires_in": 3600}
 
     async def fake_userinfo(access_token, client=None):
         return {"email": "owner@gmail.com"}
@@ -114,17 +123,42 @@ def test_callback_sets_encrypted_cookie_for_allowed_email(monkeypatch):
     monkeypatch.setattr(auth, "fetch_userinfo", fake_userinfo)
 
     client = TestClient(index.app, follow_redirects=False)
-    client.cookies.set(auth.OAUTH_STATE_COOKIE, "s123")
-    resp = client.get("/auth/callback?code=abc&state=s123")
-    assert resp.status_code == 303
-    assert resp.headers["location"] == "/"
-    cookie_val = resp.cookies.get(auth.COOKIE_NAME)
-    assert cookie_val
-    session = auth.decrypt_session(cookie_val.strip('"'))
-    assert session is not None, f"Failed to decrypt cookie: {cookie_val!r}"
-    assert session["email"] == "owner@gmail.com"
-    assert session["access_token"] == "acc-ok"
-    assert session["refresh_token"] == "ref-ok"
+
+    # Step 1: Health callback saves partial session and redirects to Sheets OAuth
+    client.cookies.set(auth.OAUTH_STATE_COOKIE, "health:step1")
+    resp1 = client.get("/auth/callback?code=health-code&state=health:step1")
+    assert resp1.status_code == 303
+    parsed = urlparse(resp1.headers["location"])
+    assert parsed.netloc == "accounts.google.com"
+    params = parse_qs(parsed.query)
+    assert "include_granted_scopes" not in params
+    assert params["login_hint"] == ["owner@gmail.com"]
+    assert "spreadsheets" in params["scope"][0]
+    assert "googlehealth" not in params["scope"][0]
+    sheets_state = params["state"][0]
+    assert sheets_state.startswith("sheets:")
+
+    partial_cookie = resp1.cookies.get(auth.COOKIE_NAME)
+    assert partial_cookie
+    partial = auth.decrypt_session(partial_cookie)
+    assert partial["health_access_token"] == "h-acc"
+    assert "sheets_access_token" not in partial
+
+    # Step 2: Sheets callback merges Sheets tokens and redirects to /
+    client.cookies.set(auth.COOKIE_NAME, partial_cookie)
+    client.cookies.set(auth.OAUTH_STATE_COOKIE, sheets_state)
+    resp2 = client.get(f"/auth/callback?code=sheets-code&state={sheets_state}")
+    assert resp2.status_code == 303
+    assert resp2.headers["location"] == "/"
+
+    final_cookie = resp2.cookies.get(auth.COOKIE_NAME)
+    assert final_cookie
+    final = auth.decrypt_session(final_cookie)
+    assert final["email"] == "owner@gmail.com"
+    assert final["health_access_token"] == "h-acc"
+    assert final["health_refresh_token"] == "h-ref"
+    assert final["sheets_access_token"] == "s-acc"
+    assert final["sheets_refresh_token"] == "s-ref"
 
 
 def test_missing_cookie_redirects_to_login(monkeypatch):
@@ -135,51 +169,67 @@ def test_missing_cookie_redirects_to_login(monkeypatch):
     assert resp.headers["location"] == "/auth/login"
 
 
-def test_expired_token_refreshes_and_persists_cookie_on_template_response(monkeypatch):
+def test_expired_tokens_refresh_independently_and_persist_cookie(monkeypatch):
     _setup_env(monkeypatch)
-    expiring_session = {
+    now = int(time.time())
+    session = {
         "email": "owner@gmail.com",
-        "access_token": "old-acc",
-        "refresh_token": "valid-ref",
-        "expires_at": int(time.time()) + 30,  # within 60s buffer
+        "health_access_token": "old-h",
+        "health_refresh_token": "h-ref",
+        "health_expires_at": now + 30,  # within 60s buffer
+        "sheets_access_token": "old-s",
+        "sheets_refresh_token": "s-ref",
+        "sheets_expires_at": now + 3600,  # still valid
     }
 
+    refreshed_tokens: list[str] = []
+
     async def fake_refresh(refresh_token, client=None):
-        assert refresh_token == "valid-ref"
-        return {"access_token": "new-acc", "expires_in": 3600}
+        refreshed_tokens.append(refresh_token)
+        if refresh_token == "h-ref":
+            return {"access_token": "new-h", "expires_in": 3600}
+        return {"access_token": "new-s", "expires_in": 3600}
 
     async def fake_biometrics(access_token, tz_name=None, target_date=None, client=None):
-        assert access_token == "new-acc"
+        assert access_token == "new-h"
         from api.health import BiometricsResult
 
         return BiometricsResult(date_str="2026-12-24")
 
+    async def fake_ensure_headers(access_token, **kwargs):
+        assert access_token == "old-s"
+        return True, None
+
     async def fake_check_logged(access_token, today_str, **kwargs):
-        assert access_token == "new-acc"
+        assert access_token == "old-s"
         return False, None
 
     monkeypatch.setattr(auth, "refresh_access_token", fake_refresh)
     monkeypatch.setattr(index.health, "fetch_biometrics", fake_biometrics)
+    monkeypatch.setattr(index.sheets, "ensure_headers", fake_ensure_headers)
     monkeypatch.setattr(index.sheets, "check_already_logged", fake_check_logged)
 
     client = TestClient(index.app, follow_redirects=False)
-    client.cookies.set(auth.COOKIE_NAME, auth.encrypt_session(expiring_session))
+    client.cookies.set(auth.COOKIE_NAME, auth.encrypt_session(session))
     resp = client.get("/")
     assert resp.status_code == 200
-    assert auth.COOKIE_NAME in resp.cookies
-    updated = auth.decrypt_session(resp.cookies[auth.COOKIE_NAME].strip('"'))
-    assert updated is not None, f"Failed to decrypt refreshed cookie: {resp.cookies[auth.COOKIE_NAME]!r}"
-    assert updated["access_token"] == "new-acc"
-    assert updated["refresh_token"] == "valid-ref"
+    assert refreshed_tokens == ["h-ref"]
+    updated = auth.decrypt_session(resp.cookies[auth.COOKIE_NAME])
+    assert updated["health_access_token"] == "new-h"
+    assert updated["sheets_access_token"] == "old-s"
 
 
 def test_failed_refresh_clears_cookie_and_redirects(monkeypatch):
     _setup_env(monkeypatch)
+    now = int(time.time())
     expired_session = {
         "email": "owner@gmail.com",
-        "access_token": "old-acc",
-        "refresh_token": "dead-ref",
-        "expires_at": int(time.time()) - 10,
+        "health_access_token": "old-h",
+        "health_refresh_token": "dead-h-ref",
+        "health_expires_at": now - 10,
+        "sheets_access_token": "old-s",
+        "sheets_refresh_token": "s-ref",
+        "sheets_expires_at": now + 3600,
     }
 
     async def fake_refresh(refresh_token, client=None):

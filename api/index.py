@@ -68,8 +68,8 @@ async def healthz() -> dict[str, str]:
 
 @app.get("/auth/login")
 async def login() -> RedirectResponse:
-    state = secrets.token_urlsafe(32)
-    auth_url = auth.build_google_auth_url(state=state)
+    state = f"health:{secrets.token_urlsafe(24)}"
+    auth_url = auth.build_google_auth_url(state=state, scopes=auth.HEALTH_OAUTH_SCOPES)
     response = RedirectResponse(url=auth_url, status_code=302)
     response.set_cookie(
         key=auth.OAUTH_STATE_COOKIE,
@@ -103,6 +103,13 @@ async def auth_callback(
             status_code=400,
         )
 
+    purpose = state.split(":", 1)[0] if ":" in state else ""
+    if purpose not in {"health", "sheets"}:
+        return HTMLResponse(
+            content="<h1>Invalid OAuth State</h1><p>Please try signing in again.</p><p><a href='/auth/login'>Sign in</a></p>",
+            status_code=400,
+        )
+
     if not code:
         return HTMLResponse(
             content="<h1>Missing Authorization Code</h1><p><a href='/auth/login'>Try again</a></p>",
@@ -128,11 +135,58 @@ async def auth_callback(
         return denied
 
     expires_in = int(tokens.get("expires_in", 3600))
+    expires_at = int(time.time() + expires_in)
+
+    if purpose == "health":
+        partial_session = {
+            "email": email,
+            "health_access_token": access_token,
+            "health_refresh_token": tokens.get("refresh_token", ""),
+            "health_expires_at": expires_at,
+        }
+        next_state = f"sheets:{secrets.token_urlsafe(24)}"
+        sheets_auth_url = auth.build_google_auth_url(
+            state=next_state,
+            scopes=auth.SHEETS_OAUTH_SCOPES,
+            login_hint=email,
+        )
+        response = RedirectResponse(url=sheets_auth_url, status_code=303)
+        auth.set_session_cookie(response, partial_session)
+        response.set_cookie(
+            key=auth.OAUTH_STATE_COOKIE,
+            value=next_state,
+            max_age=600,
+            httponly=True,
+            secure=auth.is_secure_cookie(),
+            samesite="lax",
+            path="/",
+        )
+        return response
+
+    raw_session = request.cookies.get(auth.COOKIE_NAME)
+    existing = auth.decrypt_session(raw_session) if raw_session else None
+    if (
+        not existing
+        or not existing.get("health_access_token")
+        or (existing.get("email") or "").strip().lower() != email.strip().lower()
+    ):
+        restart = RedirectResponse(url="/auth/login", status_code=303)
+        auth.clear_session_cookie(restart)
+        restart.delete_cookie(
+            key=auth.OAUTH_STATE_COOKIE,
+            path="/",
+            httponly=True,
+            secure=auth.is_secure_cookie(),
+            samesite="lax",
+        )
+        return restart
+
     session_data = {
+        **existing,
         "email": email,
-        "access_token": access_token,
-        "refresh_token": tokens.get("refresh_token", ""),
-        "expires_at": int(time.time() + expires_in),
+        "sheets_access_token": access_token,
+        "sheets_refresh_token": tokens.get("refresh_token", ""),
+        "sheets_expires_at": expires_at,
     }
 
     response = RedirectResponse(url="/", status_code=303)
@@ -173,16 +227,28 @@ async def index(
 ) -> HTMLResponse:
     today, _tz = health.get_local_date()
     today_str = today.isoformat()
-    access_token = session["access_token"]
 
-    biometrics, (already_logged, sheets_warning) = await asyncio.gather(
-        health.fetch_biometrics(access_token, target_date=today),
-        sheets.check_already_logged(access_token, today_str),
+    async def _sync_sheets() -> tuple[bool, list[str]]:
+        _headers_ok, headers_warning = await sheets.ensure_headers(session["sheets_access_token"])
+        already, check_warning = await sheets.check_already_logged(
+            session["sheets_access_token"],
+            today_str,
+        )
+        sheet_warnings: list[str] = []
+        for msg in (headers_warning, check_warning):
+            if msg and msg not in sheet_warnings:
+                sheet_warnings.append(msg)
+        return already, sheet_warnings
+
+    biometrics, (already_logged, sheet_warnings) = await asyncio.gather(
+        health.fetch_biometrics(session["health_access_token"], target_date=today),
+        _sync_sheets(),
     )
 
     warnings = list(biometrics.warnings)
-    if sheets_warning:
-        warnings.append(sheets_warning)
+    for msg in sheet_warnings:
+        if msg not in warnings:
+            warnings.append(msg)
 
     form_values = {
         "date": biometrics.date_str,
@@ -406,7 +472,7 @@ async def submit(
         submitted_at,
     ]
     sheets_saved, sheets_error = await sheets.append_reflection(
-        session["access_token"],
+        session["sheets_access_token"],
         row_values,
     )
 

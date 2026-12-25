@@ -12,6 +12,156 @@ logger = logging.getLogger(__name__)
 SHEETS_API_BASE = "https://sheets.googleapis.com/v4/spreadsheets"
 HTTP_TIMEOUT_SECONDS = 15.0
 
+SHEET_HEADERS: list[str] = [
+    "Date",
+    "To Bed (last night)",
+    "Out of Bed",
+    "Sleep Hrs",
+    "HRV",
+    "Anxiety",
+    "Sensitivity",
+    "Outlook",
+    "Mental Speed or Decisiveness",
+    "Symptoms",
+    "Medication Change Today",
+    "Notes",
+    "Doctor Submitted",
+    "Submitted At",
+]
+
+
+def _extract_error_message(resp: httpx.Response) -> str:
+    try:
+        err = resp.json().get("error") or {}
+        msg = err.get("message")
+        if msg:
+            return f"Google Sheets HTTP {resp.status_code}: {msg}"
+    except ValueError:
+        pass
+    return f"Google Sheets returned HTTP {resp.status_code}."
+
+
+async def ensure_headers(
+    access_token: str,
+    spreadsheet_id: str | None = None,
+    sheet_name: str | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> tuple[bool, str | None]:
+    sid, name = _get_sheet_config(spreadsheet_id, sheet_name)
+    if not sid:
+        return False, "Google Sheets SPREADSHEET_ID is not configured."
+
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "Content-Type": "application/json",
+    }
+    range_ref = _format_range(name, "A1:N1")
+    values_url = f"{SHEETS_API_BASE}/{sid}/values/{range_ref}"
+
+    async def _put_headers(http_client: httpx.AsyncClient) -> tuple[bool, str | None]:
+        resp = await http_client.put(
+            values_url,
+            headers=headers,
+            params={"valueInputOption": "USER_ENTERED"},
+            json={"values": [SHEET_HEADERS]},
+        )
+        if 200 <= resp.status_code < 300:
+            return True, None
+        logger.warning("Sheets header PUT returned status %s: %s", resp.status_code, resp.text[:2000])
+        return False, _extract_error_message(resp)
+
+    async def _run(http_client: httpx.AsyncClient) -> tuple[bool, str | None]:
+        resp = await http_client.get(values_url, headers={"Authorization": headers["Authorization"]})
+        if resp.status_code != 200:
+            logger.warning("Sheets header GET returned status %s: %s", resp.status_code, resp.text[:2000])
+            return False, _extract_error_message(resp)
+
+        try:
+            payload = resp.json()
+        except ValueError:
+            return False, "Invalid response while reading Google Sheets headers."
+
+        values = payload.get("values") or []
+        first_row = values[0] if values else []
+
+        # Case A: Already matches exact headers
+        if [str(c).strip() for c in first_row] == SHEET_HEADERS:
+            return True, None
+
+        # Case B: Empty row 1 or Case C: Existing partial header starting with "Date"
+        if (
+            not first_row
+            or all(str(c).strip() == "" for c in first_row)
+            or str(first_row[0]).strip().lower() == "date"
+        ):
+            return await _put_headers(http_client)
+
+        # Case D: Row 1 has data; insert a blank row above it first
+        meta_url = f"{SHEETS_API_BASE}/{sid}"
+        meta_resp = await http_client.get(
+            meta_url,
+            headers={"Authorization": headers["Authorization"]},
+            params={"fields": "sheets(properties(sheetId,title))"},
+        )
+        if meta_resp.status_code != 200:
+            logger.warning(
+                "Sheets metadata GET returned status %s: %s",
+                meta_resp.status_code,
+                meta_resp.text[:2000],
+            )
+            return False, _extract_error_message(meta_resp)
+
+        try:
+            sheets_list = meta_resp.json().get("sheets") or []
+        except ValueError:
+            return False, "Invalid response while reading Google Sheets metadata."
+
+        sheet_id: int | None = None
+        for entry in sheets_list:
+            props = entry.get("properties") or {}
+            if props.get("title") == name and props.get("sheetId") is not None:
+                sheet_id = props["sheetId"]
+                break
+
+        if sheet_id is None:
+            return False, f"Could not find tab '{name}' in Google Sheets."
+
+        batch_url = f"{SHEETS_API_BASE}/{sid}:batchUpdate"
+        batch_body = {
+            "requests": [
+                {
+                    "insertDimension": {
+                        "range": {
+                            "sheetId": sheet_id,
+                            "dimension": "ROWS",
+                            "startIndex": 0,
+                            "endIndex": 1,
+                        },
+                        "inheritFromBefore": False,
+                    }
+                }
+            ]
+        }
+        batch_resp = await http_client.post(batch_url, headers=headers, json=batch_body)
+        if not (200 <= batch_resp.status_code < 300):
+            logger.warning(
+                "Sheets batchUpdate returned status %s: %s",
+                batch_resp.status_code,
+                batch_resp.text[:2000],
+            )
+            return False, _extract_error_message(batch_resp)
+
+        return await _put_headers(http_client)
+
+    try:
+        if client is not None:
+            return await _run(client)
+        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as owned_client:
+            return await _run(owned_client)
+    except httpx.HTTPError as exc:
+        logger.warning("Sheets ensure_headers failed: %s", exc)
+        return False, f"Network error updating Google Sheets headers: {exc}"
+
 
 def _get_sheet_config(
     spreadsheet_id: str | None = None,
@@ -20,6 +170,11 @@ def _get_sheet_config(
     sid = spreadsheet_id if spreadsheet_id is not None else os.getenv("SPREADSHEET_ID", "")
     name = sheet_name if sheet_name is not None else os.getenv("SHEET_NAME", "Reflections")
     return sid.strip(), (name.strip() or "Reflections")
+
+
+def _format_range(sheet_name: str, a1_cells: str) -> str:
+    escaped = sheet_name.replace("'", "''")
+    return quote(f"'{escaped}'!{a1_cells}", safe="!")
 
 
 async def check_already_logged(
@@ -33,7 +188,7 @@ async def check_already_logged(
     if not sid:
         return False, "Google Sheets SPREADSHEET_ID is not configured."
 
-    range_ref = quote(f"{name}!A:A", safe="!")
+    range_ref = _format_range(name, "A:A")
     url = f"{SHEETS_API_BASE}/{sid}/values/{range_ref}"
     headers = {"Authorization": f"Bearer {access_token}"}
 
@@ -48,7 +203,7 @@ async def check_already_logged(
         return False, "Could not verify whether today is already logged in Google Sheets."
 
     if resp.status_code != 200:
-        logger.warning("Sheets GET returned status %s: %s", resp.status_code, resp.text[:200])
+        logger.warning("Sheets GET returned status %s: %s", resp.status_code, resp.text[:2000])
         return False, f"Could not check Google Sheets (HTTP {resp.status_code})."
 
     try:
@@ -75,7 +230,7 @@ async def append_reflection(
     if not sid:
         return False, "Google Sheets SPREADSHEET_ID is not configured."
 
-    range_ref = quote(f"{name}!A:N", safe="!")
+    range_ref = _format_range(name, "A:N")
     url = f"{SHEETS_API_BASE}/{sid}/values/{range_ref}:append"
     headers = {
         "Authorization": f"Bearer {access_token}",
@@ -100,5 +255,5 @@ async def append_reflection(
     if 200 <= resp.status_code < 300:
         return True, None
 
-    logger.warning("Sheets append returned status %s: %s", resp.status_code, resp.text[:200])
+    logger.warning("Sheets append returned status %s: %s", resp.status_code, resp.text[:2000])
     return False, f"Google Sheets returned HTTP {resp.status_code}."

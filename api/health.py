@@ -91,7 +91,7 @@ async def fetch_sleep(
         return None, "Could not reach Google Health for sleep data. Please enter it manually."
 
     if resp.status_code != 200:
-        logger.warning("Sleep API returned status %s: %s", resp.status_code, resp.text[:200])
+        logger.warning("Sleep API returned status %s: %s", resp.status_code, resp.text[:2000])
         return (
             None,
             f"Google Health sleep lookup failed (HTTP {resp.status_code}). Please enter it manually.",
@@ -171,7 +171,7 @@ async def fetch_hrv(
         return None, "Could not reach Google Health for HRV data. Please enter it manually."
 
     if resp.status_code != 200:
-        logger.warning("HRV API returned status %s: %s", resp.status_code, resp.text[:200])
+        logger.warning("HRV API returned status %s: %s", resp.status_code, resp.text[:2000])
         return (
             None,
             f"Google Health HRV lookup failed (HTTP {resp.status_code}). Please enter it manually.",
