@@ -111,3 +111,9 @@
   <a href="/insights" class="btn btn-secondary">View Insights</a>
 </div>
 {% endblock %}
+
+{% block scripts %}
+<script>
+  try { localStorage.removeItem('dr_draft_' + {{ submission.date | tojson }}); } catch {}
+</script>
+{% endblock %}

@@ -231,6 +231,9 @@ def test_insights_get_and_generate_routes(monkeypatch):
     r_get = client.get("/insights")
     assert r_get.status_code == 200
     assert "7-Day vs. 30-Day Averages" in r_get.text
+    assert "30d Trend" in r_get.text
+    assert "<svg" in r_get.text
+    assert "Medication change date" in r_get.text
     assert "gemini-flash-latest" in r_get.text
 
     # Bad CSRF rejected
@@ -295,3 +298,33 @@ def test_weekly_digest_auth_and_happy_path(monkeypatch):
     assert "Weekly Digest" in emails_sent[0]["subject"]
     assert len(digests_saved) == 1
     assert digests_saved[0][1] == "weekly_sunday"
+
+
+def test_build_sparkline_svg_and_edge_cases():
+    start = date(2026, 11, 25)
+    end = date(2026, 12, 24)
+    svg = insights.build_sparkline_svg(
+        series=[(date(2026, 12, 1), 7.0), (date(2026, 12, 24), 8.0)],
+        start_date=start,
+        end_date=end,
+        med_dates={date(2026, 12, 1)},
+        label="Sleep Hrs",
+    )
+    assert "<svg" in svg
+    assert "<polyline" in svg
+    assert "<circle" in svg
+    assert "Medication change: 2026-12-01" in svg
+
+    # Flat single-point series does not divide by zero
+    single = insights.build_sparkline_svg(
+        series=[(date(2026, 12, 24), 7.0)],
+        start_date=start,
+        end_date=end,
+        med_dates=set(),
+        label="Sleep Hrs",
+    )
+    assert "<svg" in single
+    assert "<circle" in single
+    assert "<polyline" not in single
+
+    assert insights.build_sparkline_svg([], start, end, set(), "Empty") == ""

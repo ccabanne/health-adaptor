@@ -81,6 +81,8 @@ def test_index_renders_prefilled_biometrics_and_already_logged_banner(monkeypatc
     assert "SLOW" in resp.text
     assert "Mental Speed or Decisiveness" in resp.text
     assert "Temperature Dysregulation" in resp.text
+    assert "manifest.webmanifest" in resp.text
+    assert "dr_draft_" in resp.text
 
 
 def test_submit_happy_path_direct_post(monkeypatch):
@@ -134,6 +136,7 @@ def test_submit_happy_path_direct_post(monkeypatch):
     assert resp.status_code == 200
     assert "Saved to Google Sheets:" in resp.text
     assert "Yes" in resp.text
+    assert "localStorage.removeItem('dr_draft_'" in resp.text
     assert len(appended_rows) == 1
     assert len(appended_rows[0]) == 23
     assert appended_rows[0][:13] == [
@@ -256,3 +259,26 @@ def test_logout_clears_cookie(monkeypatch):
     assert resp.status_code == 200
     assert "Signed Out" in resp.text
     assert "Max-Age=0" in resp.headers.get("set-cookie", "")
+
+
+def test_pwa_manifest_and_icons():
+    client = TestClient(index.app)
+    r_manifest = client.get("/manifest.webmanifest")
+    assert r_manifest.status_code == 200
+    assert "application/manifest+json" in r_manifest.headers["content-type"]
+    data = r_manifest.json()
+    assert data["display"] == "standalone"
+    assert data["theme_color"] == "#577023"
+
+    r_svg = client.get("/icon.svg")
+    assert r_svg.status_code == 200
+    assert "<svg" in r_svg.text
+
+    r_fav = client.get("/favicon.ico")
+    assert r_fav.status_code == 200
+
+    for icon_path in ("/icon-192.png", "/icon-512.png"):
+        r_png = client.get(icon_path)
+        assert r_png.status_code == 200
+        assert r_png.headers["content-type"] == "image/png"
+        assert r_png.content.startswith(b"\x89PNG\r\n\x1a\n")

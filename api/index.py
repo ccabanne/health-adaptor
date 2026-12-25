@@ -13,7 +13,7 @@ from typing import Any, List, Optional
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Form, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 
 from api import auth, forms, health, insights, sheets
@@ -21,7 +21,17 @@ from api import auth, forms, health, insights, sheets
 load_dotenv()
 
 TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "templates"
+ASSETS_DIR = TEMPLATES_DIR / "assets"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+
+ICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192">'
+    '<rect width="192" height="192" rx="40" fill="#577023"/>'
+    '<circle cx="96" cy="96" r="46" fill="none" stroke="#ffffff" stroke-width="11"/>'
+    '<path d="M74 97l15 15 30-32" fill="none" stroke="#ffffff" stroke-width="11" '
+    'stroke-linecap="round" stroke-linejoin="round"/>'
+    '</svg>'
+)
 
 app = FastAPI(title="Daily Reflection Helper")
 
@@ -90,6 +100,68 @@ async def persist_refreshed_session(request: Request, call_next: Any) -> Any:
 @app.get("/healthz")
 async def healthz() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/manifest.webmanifest")
+async def pwa_manifest() -> JSONResponse:
+    return JSONResponse(
+        content={
+            "name": "Daily Reflection",
+            "short_name": "Reflection",
+            "start_url": "/",
+            "display": "standalone",
+            "background_color": "#eef1e9",
+            "theme_color": "#577023",
+            "icons": [
+                {
+                    "src": "/icon.svg",
+                    "sizes": "any",
+                    "type": "image/svg+xml",
+                    "purpose": "any maskable",
+                },
+                {
+                    "src": "/icon-192.png",
+                    "sizes": "192x192",
+                    "type": "image/png",
+                },
+                {
+                    "src": "/icon-512.png",
+                    "sizes": "512x512",
+                    "type": "image/png",
+                },
+            ],
+        },
+        media_type="application/manifest+json",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+@app.get("/icon.svg")
+@app.get("/favicon.ico")
+async def icon_svg() -> Response:
+    return Response(
+        content=ICON_SVG,
+        media_type="image/svg+xml",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+@app.get("/icon-192.png")
+async def icon_192() -> FileResponse:
+    return FileResponse(
+        path=ASSETS_DIR / "icon-192.png",
+        media_type="image/png",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+@app.get("/icon-512.png")
+async def icon_512() -> FileResponse:
+    return FileResponse(
+        path=ASSETS_DIR / "icon-512.png",
+        media_type="image/png",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
 
 
 @app.get("/auth/login")

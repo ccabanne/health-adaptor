@@ -87,6 +87,7 @@ class MetricStat:
     count_30d: int
     unit: str
     decimals: int
+    sparkline_svg: str = ""
 
 
 @dataclass
@@ -202,6 +203,71 @@ def _extract_symptoms(entries: list[dict[str, str]]) -> list[tuple[str, int]]:
     return counter.most_common()
 
 
+def build_sparkline_svg(
+    series: list[tuple[date, float]],
+    start_date: date,
+    end_date: date,
+    med_dates: set[date],
+    label: str,
+    width: int = 128,
+    height: int = 30,
+) -> str:
+    if not series:
+        return ""
+
+    pad_x = 4.0
+    pad_y = 4.0
+    usable_w = max(1.0, width - 2 * pad_x)
+    usable_h = max(1.0, height - 2 * pad_y)
+    span_days = max(1, (end_date - start_date).days)
+
+    def _x(d: date) -> float:
+        ratio = max(0.0, min(1.0, (d - start_date).days / span_days))
+        return round(pad_x + ratio * usable_w, 1)
+
+    vals = [v for _, v in series]
+    min_v, max_v = min(vals), max(vals)
+    val_span = max_v - min_v
+
+    def _y(v: float) -> float:
+        if val_span <= 0:
+            return round(pad_y + usable_h / 2.0, 1)
+        ratio = (v - min_v) / val_span
+        return round(pad_y + (1.0 - ratio) * usable_h, 1)
+
+    parts: list[str] = [
+        f'<svg class="sparkline" width="{width}" height="{height}" viewBox="0 0 {width} {height}" '
+        f'role="img" aria-label="{html.escape(label)} 30-day trend">'
+    ]
+
+    for md in sorted(med_dates):
+        if start_date <= md <= end_date:
+            mx = _x(md)
+            parts.append(
+                f'<line x1="{mx}" y1="1" x2="{mx}" y2="{height - 1}" '
+                f'stroke="#b36b00" stroke-width="1.25" stroke-dasharray="2,2">'
+                f'<title>Medication change: {md.isoformat()}</title></line>'
+            )
+
+    points = [(_x(d), _y(v), d, v) for d, v in sorted(series, key=lambda item: item[0])]
+    if len(points) >= 2:
+        poly = " ".join(f"{x},{y}" for x, y, _, _ in points)
+        parts.append(
+            f'<polyline points="{poly}" fill="none" stroke="var(--primary)" '
+            f'stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" />'
+        )
+
+    for idx, (x, y, d, v) in enumerate(points):
+        r = "2.8" if idx == len(points) - 1 else "1.8"
+        parts.append(
+            f'<circle cx="{x}" cy="{y}" r="{r}" fill="var(--primary)">'
+            f'<title>{d.isoformat()}: {v:g}</title></circle>'
+        )
+
+    parts.append("</svg>")
+    return "".join(parts)
+
+
 def compute_trend_stats(
     entries: list[dict[str, str]],
     today: date | None = None,
@@ -222,10 +288,22 @@ def compute_trend_stats(
             if d >= cutoff_7:
                 entries_7.append(e)
 
+    med_changes = [
+        {"date": e["date"], "change": e["medication_change"]}
+        for e in entries_30
+        if e.get("medication_change", "").strip().lower() not in {"", "none", "n/a", "no", "-"}
+    ]
+    med_date_set = {date.fromisoformat(mc["date"]) for mc in med_changes}
+
     metrics: list[MetricStat] = []
     for key, label, unit, decimals in METRIC_DEFS:
         vals_7 = [v for e in entries_7 if (v := _to_float(e.get(key))) is not None]
-        vals_30 = [v for e in entries_30 if (v := _to_float(e.get(key))) is not None]
+        series_30 = [
+            (date.fromisoformat(e["date"]), v)
+            for e in entries_30
+            if (v := _to_float(e.get(key))) is not None
+        ]
+        vals_30 = [v for _, v in series_30]
         if not vals_30 and not vals_7:
             continue
         avg_7 = round(sum(vals_7) / len(vals_7), decimals) if vals_7 else None
@@ -234,6 +312,13 @@ def compute_trend_stats(
             round(avg_7 - avg_30, decimals)
             if avg_7 is not None and avg_30 is not None
             else None
+        )
+        sparkline = build_sparkline_svg(
+            series=series_30,
+            start_date=cutoff_30,
+            end_date=ref_date,
+            med_dates=med_date_set,
+            label=label,
         )
         metrics.append(
             MetricStat(
@@ -248,14 +333,9 @@ def compute_trend_stats(
                 count_30d=len(vals_30),
                 unit=unit,
                 decimals=decimals,
+                sparkline_svg=sparkline,
             )
         )
-
-    med_changes = [
-        {"date": e["date"], "change": e["medication_change"]}
-        for e in entries_30
-        if e.get("medication_change", "").strip().lower() not in {"", "none", "n/a", "no", "-"}
-    ]
 
     notable: list[str] = []
     for key, label, mode in (

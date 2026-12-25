@@ -82,7 +82,7 @@
   {% endif %}
 </section>
 
-<form id="reflection-form" method="POST" action="/submit" aria-labelledby="form-heading">
+<form id="reflection-form" method="POST" action="/submit" aria-labelledby="form-heading" data-has-server-errors="{{ '1' if errors else '0' }}">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
   {% for key, val in extra_metrics.items() %}
   <input type="hidden" name="{{ key }}" value="{{ val }}">
@@ -472,7 +472,10 @@
   </div>
 
   <div class="actions-row">
-    <button type="submit" id="submit-btn" class="btn btn-primary">Submit</button>
+    <div style="display:flex;align-items:center;gap:0.75rem;">
+      <button type="submit" id="submit-btn" class="btn btn-primary">Submit</button>
+      <span id="draft-status" class="q-desc" role="status" style="margin:0;"></span>
+    </div>
     <button type="reset" class="btn btn-text">Clear form</button>
   </div>
 </form>
@@ -487,7 +490,104 @@
   (() => {
     const form = document.getElementById('reflection-form');
     const submitBtn = document.getElementById('submit-btn');
+    const draftStatus = document.getElementById('draft-status');
     if (!form) return;
+
+    const DRAFT_PREFIX = 'dr_draft_';
+    const dateInput = document.getElementById('date');
+    const draftKey = () => `${DRAFT_PREFIX}${(dateInput && dateInput.value) || 'today'}`;
+    const BIOMETRIC_FIELDS = ['bedtime', 'wake_time', 'hours_slept', 'hrv_ms'];
+    const TEXT_FIELDS = ['symptoms_other', 'medication_change', 'notes'];
+    const RADIO_FIELDS = ['anxiety', 'sensitivity', 'outlook', 'mental_speed'];
+    const editedBiometrics = new Set();
+
+    const setDraftStatus = (msg) => {
+      if (draftStatus) draftStatus.textContent = msg;
+    };
+
+    const pruneOldDrafts = (keepKey) => {
+      try {
+        for (let i = localStorage.length - 1; i >= 0; i--) {
+          const k = localStorage.key(i);
+          if (k && k.startsWith(DRAFT_PREFIX) && k !== keepKey) {
+            localStorage.removeItem(k);
+          }
+        }
+      } catch {}
+    };
+
+    const saveDraft = () => {
+      try {
+        const draft = { editedBiometrics: Array.from(editedBiometrics) };
+        BIOMETRIC_FIELDS.forEach((name) => {
+          const el = form.elements.namedItem(name);
+          if (el && editedBiometrics.has(name)) draft[name] = el.value;
+        });
+        TEXT_FIELDS.forEach((name) => {
+          const el = form.elements.namedItem(name);
+          if (el) draft[name] = el.value;
+        });
+        RADIO_FIELDS.forEach((name) => {
+          const checked = form.querySelector(`input[name="${name}"]:checked`);
+          if (checked) draft[name] = checked.value;
+        });
+        draft.symptoms = Array.from(
+          form.querySelectorAll('input[name="symptoms"]:checked')
+        ).map((el) => el.value);
+        localStorage.setItem(draftKey(), JSON.stringify(draft));
+        setDraftStatus('Draft saved');
+      } catch {}
+    };
+
+    const restoreDraft = () => {
+      if (form.dataset.hasServerErrors === '1') return;
+      try {
+        const key = draftKey();
+        pruneOldDrafts(key);
+        const raw = localStorage.getItem(key);
+        if (!raw) return;
+        const draft = JSON.parse(raw);
+        if (!draft || typeof draft !== 'object') return;
+        let restored = false;
+        const savedEdited = new Set(Array.isArray(draft.editedBiometrics) ? draft.editedBiometrics : []);
+        BIOMETRIC_FIELDS.forEach((name) => {
+          const el = form.elements.namedItem(name);
+          if (el && draft[name] !== undefined && (savedEdited.has(name) || !el.value)) {
+            el.value = draft[name];
+            editedBiometrics.add(name);
+            restored = true;
+          }
+        });
+        TEXT_FIELDS.forEach((name) => {
+          const el = form.elements.namedItem(name);
+          if (el && typeof draft[name] === 'string' && draft[name] !== '') {
+            el.value = draft[name];
+            restored = true;
+          }
+        });
+        RADIO_FIELDS.forEach((name) => {
+          if (draft[name] !== undefined && draft[name] !== '') {
+            const target = form.querySelector(`input[name="${name}"][value="${CSS.escape(String(draft[name]))}"]`);
+            if (target) {
+              target.checked = true;
+              restored = true;
+            }
+          }
+        });
+        if (Array.isArray(draft.symptoms) && draft.symptoms.length > 0) {
+          const wanted = new Set(draft.symptoms);
+          form.querySelectorAll('input[name="symptoms"]').forEach((el) => {
+            if (wanted.has(el.value)) {
+              el.checked = true;
+              restored = true;
+            }
+          });
+        }
+        if (restored) setDraftStatus('Restored unsaved draft');
+      } catch {}
+    };
+
+    restoreDraft();
 
     const linkError = (el, shown) => {
       const errorId = el.dataset.error;
@@ -589,6 +689,10 @@
 
     form.addEventListener('input', (e) => {
       const el = e.target;
+      if (el.name && BIOMETRIC_FIELDS.includes(el.name)) {
+        editedBiometrics.add(el.name);
+      }
+      saveDraft();
       if (!supportsUserInvalid && el.checkValidity) {
         const state = dirtyState.get(el) || { interacted: false, blurred: false };
         state.interacted = true;
@@ -597,6 +701,14 @@
         return;
       }
       if (el.hasAttribute('aria-invalid')) syncAria(el, false);
+    });
+
+    form.addEventListener('change', (e) => {
+      const el = e.target;
+      if (el.name && BIOMETRIC_FIELDS.includes(el.name)) {
+        editedBiometrics.add(el.name);
+      }
+      saveDraft();
     });
 
     form.addEventListener('invalid', (e) => {
@@ -611,6 +723,9 @@
     }, true);
 
     form.addEventListener('reset', () => {
+      try { localStorage.removeItem(draftKey()); } catch {}
+      editedBiometrics.clear();
+      setDraftStatus('');
       setTimeout(() => {
         form.querySelectorAll('input, textarea').forEach((el) => {
           dirtyState.delete(el);
