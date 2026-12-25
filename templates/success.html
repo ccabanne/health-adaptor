@@ -2,10 +2,10 @@
 {% block title %}Reflection Submitted — {{ submission.date }}{% endblock %}
 
 {% block content %}
-<header class="top-bar">
-  <div>
-    <h1>Reflection Saved</h1>
-    <p class="subtitle">{{ submission.date }}</p>
+<header class="card title-card">
+  <div class="title-card-header">
+    <h1>Daily Reflection</h1>
+    <p class="subtitle">Your response has been recorded for {{ submission.date }}.</p>
   </div>
 </header>
 
@@ -55,29 +55,29 @@
     <dt>Date</dt>
     <dd>{{ submission.date }}</dd>
 
-    <dt>Bedtime</dt>
+    <dt>To Bed</dt>
     <dd>{{ submission.bedtime }}</dd>
 
-    <dt>Wake Time</dt>
+    <dt>Out of Bed</dt>
     <dd>{{ submission.wake_time }}</dd>
 
-    <dt>Hours Slept</dt>
+    <dt>Sleep Hrs</dt>
     <dd>{{ submission.hours_slept }}</dd>
 
-    <dt>HRV (ms)</dt>
+    <dt>HRV</dt>
     <dd>{{ submission.hrv_ms if submission.hrv_ms else "—" }}</dd>
 
-    <dt>Anxiety (0–5)</dt>
-    <dd>{{ submission.anxiety }}</dd>
+    <dt>Anxiety</dt>
+    <dd>{{ submission.anxiety }} / 5</dd>
 
-    <dt>Sensitivity (0–5)</dt>
-    <dd>{{ submission.sensitivity }}</dd>
+    <dt>Sensitivity</dt>
+    <dd>{{ submission.sensitivity }} / 5</dd>
 
-    <dt>Outlook (0–10)</dt>
-    <dd>{{ submission.outlook }}</dd>
+    <dt>Outlook</dt>
+    <dd>{{ submission.outlook }} / 10</dd>
 
-    <dt>Mental Speed (0–10)</dt>
-    <dd>{{ submission.mental_speed }}</dd>
+    <dt>Mental Speed</dt>
+    <dd>{{ submission.mental_speed }} / 10</dd>
 
     <dt>Symptoms</dt>
     <dd>{{ symptoms_display if symptoms_display else "—" }}</dd>
@@ -90,5 +90,7 @@
   </dl>
 </section>
 
-<a href="/" class="btn btn-secondary" style="width: 100%;">Back to Daily Reflection</a>
+<div class="actions-row">
+  <a href="/" class="btn btn-text">Submit another response</a>
+</div>
 {% endblock %}

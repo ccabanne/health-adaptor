@@ -2,15 +2,20 @@
 {% block title %}Daily Reflection — {{ date_str }}{% endblock %}
 
 {% block content %}
-<header class="top-bar">
-  <div>
+<header class="card title-card">
+  <div class="title-card-header">
     <h1 id="form-heading">Daily Reflection</h1>
-    <p class="subtitle">{{ date_str }} &middot; {{ email }}</p>
   </div>
-  <form method="POST" action="/auth/logout">
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <button type="submit" class="btn btn-ghost">Sign out</button>
-  </form>
+  <hr class="title-divider">
+  <div class="account-row">
+    <span class="account-meta">{{ email }} &middot; {{ date_str }}</span>
+    <form method="POST" action="/auth/logout">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit" class="btn btn-text">Sign out</button>
+    </form>
+  </div>
+  <hr class="title-divider">
+  <p class="required-note">* Indicates required question</p>
 </header>
 
 {% if already_logged %}
@@ -40,7 +45,7 @@
 </div>
 {% endif %}
 
-<section class="card" aria-label="Biometrics status">
+<section class="card biometrics-card" aria-label="Biometrics status">
   <div class="status-row">
     <div class="badges">
       {% if sleep_autofilled %}
@@ -62,118 +67,148 @@
 <form id="reflection-form" method="POST" action="/submit" aria-labelledby="form-heading">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
 
+  <!-- 1. Date -->
   <div class="card">
-    <fieldset>
-      <legend>Last Night's Sleep &amp; Recovery</legend>
-
-      <div class="field">
-        <label for="date">Date <span aria-hidden="true">*</span></label>
-        <input
-          type="date"
-          id="date"
-          name="date"
-          value="{{ form_values.date }}"
-          required
-          aria-invalid="{{ 'true' if errors.get('date') else 'false' }}"
-          data-error="date-error"
-        >
-        <div id="date-error" class="error-msg{% if errors.get('date') %} server-error{% endif %}">
-          <span role="img" aria-label="Error">✕</span> {{ errors.get('date', 'Enter a valid date.') }}
-        </div>
+    <div class="q-card-inner">
+      <label class="q-title" for="date">Date <span class="req-star" aria-hidden="true">*</span></label>
+      <input
+        type="date"
+        id="date"
+        name="date"
+        value="{{ form_values.date }}"
+        required
+        aria-invalid="{{ 'true' if errors.get('date') else 'false' }}"
+        data-error="date-error"
+      >
+      <div id="date-error" class="error-msg{% if errors.get('date') %} server-error{% endif %}">
+        <span role="img" aria-label="Error">✕</span> {{ errors.get('date', 'Enter a valid date.') }}
       </div>
-
-      <div class="field">
-        <label for="bedtime">Time to bed <span aria-hidden="true">*</span></label>
-        <span id="bedtime-hint" class="hint">Local time you went to sleep (24-hour HH:MM on some browsers).</span>
-        <input
-          type="time"
-          id="bedtime"
-          name="bedtime"
-          value="{{ form_values.bedtime }}"
-          required
-          aria-describedby="bedtime-hint"
-          aria-invalid="{{ 'true' if errors.get('bedtime') else 'false' }}"
-          data-error="bedtime-error"
-        >
-        <div id="bedtime-error" class="error-msg{% if errors.get('bedtime') %} server-error{% endif %}">
-          <span role="img" aria-label="Error">✕</span> {{ errors.get('bedtime', 'Enter the time you went to bed.') }}
-        </div>
-      </div>
-
-      <div class="field">
-        <label for="wake_time">Time out of bed <span aria-hidden="true">*</span></label>
-        <span id="wake-hint" class="hint">Local time you woke up this morning.</span>
-        <input
-          type="time"
-          id="wake_time"
-          name="wake_time"
-          value="{{ form_values.wake_time }}"
-          required
-          aria-describedby="wake-hint"
-          aria-invalid="{{ 'true' if errors.get('wake_time') else 'false' }}"
-          data-error="wake-error"
-        >
-        <div id="wake-error" class="error-msg{% if errors.get('wake_time') %} server-error{% endif %}">
-          <span role="img" aria-label="Error">✕</span> {{ errors.get('wake_time', 'Enter the time you got out of bed.') }}
-        </div>
-      </div>
-
-      <div class="field">
-        <label for="hours_slept">Total hours slept <span aria-hidden="true">*</span></label>
-        <span id="hours-hint" class="hint">Between 0 and 24 hours (e.g., 7.58).</span>
-        <input
-          type="number"
-          id="hours_slept"
-          name="hours_slept"
-          value="{{ form_values.hours_slept }}"
-          step="0.01"
-          min="0"
-          max="24"
-          inputmode="decimal"
-          enterkeyhint="next"
-          required
-          aria-describedby="hours-hint"
-          aria-invalid="{{ 'true' if errors.get('hours_slept') else 'false' }}"
-          data-error="hours-error"
-        >
-        <div id="hours-error" class="error-msg{% if errors.get('hours_slept') %} server-error{% endif %}">
-          <span role="img" aria-label="Error">✕</span> {{ errors.get('hours_slept', 'Enter a number between 0 and 24.') }}
-        </div>
-      </div>
-
-      <div class="field">
-        <label for="hrv_ms">HRV (ms)</label>
-        <span id="hrv-hint" class="hint">Optional overnight heart rate variability in milliseconds.</span>
-        <input
-          type="number"
-          id="hrv_ms"
-          name="hrv_ms"
-          value="{{ form_values.hrv_ms }}"
-          step="0.1"
-          min="0"
-          max="500"
-          inputmode="decimal"
-          enterkeyhint="next"
-          aria-describedby="hrv-hint"
-          aria-invalid="{{ 'true' if errors.get('hrv_ms') else 'false' }}"
-          data-error="hrv-error"
-        >
-        <div id="hrv-error" class="error-msg{% if errors.get('hrv_ms') %} server-error{% endif %}">
-          <span role="img" aria-label="Error">✕</span> {{ errors.get('hrv_ms', 'Enter a value between 0 and 500.') }}
-        </div>
-      </div>
-    </fieldset>
+    </div>
   </div>
 
+  <!-- 2. To Bed (last night) -->
   <div class="card">
-    <fieldset>
-      <legend>Mood &amp; Cognition</legend>
+    <div class="q-card-inner">
+      <label class="q-title" for="bedtime">To Bed (last night) <span class="req-star" aria-hidden="true">*</span></label>
+      <span id="bedtime-hint" class="q-desc">When did you start trying to sleep last night.</span>
+      <input
+        type="time"
+        id="bedtime"
+        name="bedtime"
+        value="{{ form_values.bedtime }}"
+        required
+        aria-describedby="bedtime-hint"
+        aria-invalid="{{ 'true' if errors.get('bedtime') else 'false' }}"
+        data-error="bedtime-error"
+      >
+      <div id="bedtime-error" class="error-msg{% if errors.get('bedtime') %} server-error{% endif %}">
+        <span role="img" aria-label="Error">✕</span> {{ errors.get('bedtime', 'Enter the time you went to bed.') }}
+      </div>
+    </div>
+  </div>
 
-      <fieldset class="scale-fieldset" aria-describedby="anxiety-error">
-        <legend>Anxiety (0–5) <span aria-hidden="true">*</span></legend>
-        <div class="scale-grid">
-          {% for n in range(0, 6) %}
-          <div class="scale-option">
+  <!-- 3. Out of Bed -->
+  <div class="card">
+    <div class="q-card-inner">
+      <label class="q-title" for="wake_time">Out of Bed <span class="req-star" aria-hidden="true">*</span></label>
+      <span id="wake-hint" class="q-desc">When did you get out of bed for the last time last night.</span>
+      <input
+        type="time"
+        id="wake_time"
+        name="wake_time"
+        value="{{ form_values.wake_time }}"
+        required
+        aria-describedby="wake-hint"
+        aria-invalid="{{ 'true' if errors.get('wake_time') else 'false' }}"
+        data-error="wake-error"
+      >
+      <div id="wake-error" class="error-msg{% if errors.get('wake_time') %} server-error{% endif %}">
+        <span role="img" aria-label="Error">✕</span> {{ errors.get('wake_time', 'Enter the time you got out of bed.') }}
+      </div>
+    </div>
+  </div>
+
+  <!-- 4. Sleep Hrs -->
+  <div class="card">
+    <div class="q-card-inner">
+      <label class="q-title" for="hours_slept">Sleep Hrs <span class="req-star" aria-hidden="true">*</span></label>
+      <span id="hours-hint" class="q-desc">What is your best estimate of the number of hours you actually slept.</span>
+      <input
+        type="number"
+        id="hours_slept"
+        name="hours_slept"
+        value="{{ form_values.hours_slept }}"
+        placeholder="Your answer"
+        step="0.01"
+        min="0"
+        max="24"
+        inputmode="decimal"
+        enterkeyhint="next"
+        required
+        aria-describedby="hours-hint"
+        aria-invalid="{{ 'true' if errors.get('hours_slept') else 'false' }}"
+        data-error="hours-error"
+      >
+      <div id="hours-error" class="error-msg{% if errors.get('hours_slept') %} server-error{% endif %}">
+        <span role="img" aria-label="Error">✕</span> {{ errors.get('hours_slept', 'Enter a number between 0 and 24.') }}
+      </div>
+    </div>
+  </div>
+
+  <!-- 5. HRV -->
+  <div class="card">
+    <div class="q-card-inner">
+      <label class="q-title" for="hrv_ms">HRV</label>
+      <input
+        type="number"
+        id="hrv_ms"
+        name="hrv_ms"
+        value="{{ form_values.hrv_ms }}"
+        placeholder="Your answer"
+        step="0.1"
+        min="0"
+        max="500"
+        inputmode="decimal"
+        enterkeyhint="next"
+        aria-invalid="{{ 'true' if errors.get('hrv_ms') else 'false' }}"
+        data-error="hrv-error"
+      >
+      <div id="hrv-error" class="error-msg{% if errors.get('hrv_ms') %} server-error{% endif %}">
+        <span role="img" aria-label="Error">✕</span> {{ errors.get('hrv_ms', 'Enter a value between 0 and 500.') }}
+      </div>
+    </div>
+  </div>
+
+  <!-- 6. Anxiety -->
+  <div class="card">
+    <fieldset aria-describedby="anxiety-error">
+      <legend class="q-title">Anxiety <span class="req-star" aria-hidden="true">*</span></legend>
+      <div class="scale-ref" aria-hidden="true">
+        <div class="scale-ref-title">ANXIETY</div>
+        <div class="scale-ref-bar grad-anxiety">
+          <div class="scale-ref-end">
+            <strong>WORRY FREE</strong>
+            Absolutely no anxiety, not even typical every day worry
+          </div>
+          <div class="scale-ref-end right">
+            <strong>FEARFUL</strong>
+            Panic, fear, terror, extreme anxiety
+          </div>
+        </div>
+        <div class="scale-ref-ticks ticks-6">
+          <span>0</span>
+          <span class="baseline">1</span>
+          <span class="baseline">2</span>
+          <span>3</span>
+          <span>4</span>
+          <span>5</span>
+        </div>
+      </div>
+      <div class="radio-scale scale-6">
+        {% for n in range(0, 6) %}
+        <div class="radio-option">
+          <label for="anxiety-{{ n }}">
+            <span>{{ n }}</span>
             <input
               type="radio"
               id="anxiety-{{ n }}"
@@ -182,20 +217,46 @@
               {% if form_values.anxiety == n|string %}checked{% endif %}
               {% if n == 0 %}required{% endif %}
             >
-            <label for="anxiety-{{ n }}">{{ n }}</label>
-          </div>
-          {% endfor %}
+          </label>
         </div>
-        <div id="anxiety-error" class="error-msg{% if errors.get('anxiety') %} server-error{% endif %}">
-          <span role="img" aria-label="Error">✕</span> {{ errors.get('anxiety', 'Select a rating from 0 to 5.') }}
-        </div>
-      </fieldset>
+        {% endfor %}
+      </div>
+      <div id="anxiety-error" class="error-msg{% if errors.get('anxiety') %} server-error{% endif %}">
+        <span role="img" aria-label="Error">✕</span> {{ errors.get('anxiety', 'Select a rating from 0 to 5.') }}
+      </div>
+    </fieldset>
+  </div>
 
-      <fieldset class="scale-fieldset" aria-describedby="sensitivity-error">
-        <legend>Sensitivity (0–5) <span aria-hidden="true">*</span></legend>
-        <div class="scale-grid">
-          {% for n in range(0, 6) %}
-          <div class="scale-option">
+  <!-- 7. Sensitivity -->
+  <div class="card">
+    <fieldset aria-describedby="sensitivity-error">
+      <legend class="q-title">Sensitivity <span class="req-star" aria-hidden="true">*</span></legend>
+      <div class="scale-ref" aria-hidden="true">
+        <div class="scale-ref-title">SENSITIVITY / IRRITABILITY</div>
+        <div class="scale-ref-bar grad-sensitivity">
+          <div class="scale-ref-end">
+            <strong>UNAFFECTED BY OTHERS</strong>
+            What others think or say about me or how they act has no effect
+          </div>
+          <div class="scale-ref-end right">
+            <strong>EXTREME SENSITIVITY OR IRRITABILITY</strong>
+            Extreme reactivity to others
+          </div>
+        </div>
+        <div class="scale-ref-ticks ticks-6">
+          <span>0</span>
+          <span class="baseline">1</span>
+          <span class="baseline">2</span>
+          <span>3</span>
+          <span>4</span>
+          <span>5</span>
+        </div>
+      </div>
+      <div class="radio-scale scale-6">
+        {% for n in range(0, 6) %}
+        <div class="radio-option">
+          <label for="sensitivity-{{ n }}">
+            <span>{{ n }}</span>
             <input
               type="radio"
               id="sensitivity-{{ n }}"
@@ -204,20 +265,51 @@
               {% if form_values.sensitivity == n|string %}checked{% endif %}
               {% if n == 0 %}required{% endif %}
             >
-            <label for="sensitivity-{{ n }}">{{ n }}</label>
-          </div>
-          {% endfor %}
+          </label>
         </div>
-        <div id="sensitivity-error" class="error-msg{% if errors.get('sensitivity') %} server-error{% endif %}">
-          <span role="img" aria-label="Error">✕</span> {{ errors.get('sensitivity', 'Select a rating from 0 to 5.') }}
-        </div>
-      </fieldset>
+        {% endfor %}
+      </div>
+      <div id="sensitivity-error" class="error-msg{% if errors.get('sensitivity') %} server-error{% endif %}">
+        <span role="img" aria-label="Error">✕</span> {{ errors.get('sensitivity', 'Select a rating from 0 to 5.') }}
+      </div>
+    </fieldset>
+  </div>
 
-      <fieldset class="scale-fieldset" aria-describedby="outlook-error">
-        <legend>Outlook (0–10) <span aria-hidden="true">*</span></legend>
-        <div class="scale-grid">
-          {% for n in range(0, 11) %}
-          <div class="scale-option">
+  <!-- 8. Outlook -->
+  <div class="card">
+    <fieldset aria-describedby="outlook-error">
+      <legend class="q-title">Outlook <span class="req-star" aria-hidden="true">*</span></legend>
+      <div class="scale-ref" aria-hidden="true">
+        <div class="scale-ref-title">OUTLOOK</div>
+        <div class="scale-ref-bar grad-outlook">
+          <div class="scale-ref-end light-text">
+            <strong>PESSIMISTIC</strong>
+            Hopeless, deeply pessimistic, sad, depressed
+          </div>
+          <div class="scale-ref-end right">
+            <strong>OPTIMISTIC</strong>
+            Exuberant optimism, happiness, feeling invincible
+          </div>
+        </div>
+        <div class="scale-ref-ticks ticks-11">
+          <span>0</span>
+          <span></span>
+          <span></span>
+          <span></span>
+          <span class="baseline">4</span>
+          <span class="baseline">5</span>
+          <span class="baseline">6</span>
+          <span></span>
+          <span></span>
+          <span></span>
+          <span>10</span>
+        </div>
+      </div>
+      <div class="radio-scale scale-11">
+        {% for n in range(0, 11) %}
+        <div class="radio-option">
+          <label for="outlook-{{ n }}">
+            <span>{{ n }}</span>
             <input
               type="radio"
               id="outlook-{{ n }}"
@@ -226,20 +318,51 @@
               {% if form_values.outlook == n|string %}checked{% endif %}
               {% if n == 0 %}required{% endif %}
             >
-            <label for="outlook-{{ n }}">{{ n }}</label>
-          </div>
-          {% endfor %}
+          </label>
         </div>
-        <div id="outlook-error" class="error-msg{% if errors.get('outlook') %} server-error{% endif %}">
-          <span role="img" aria-label="Error">✕</span> {{ errors.get('outlook', 'Select a rating from 0 to 10.') }}
-        </div>
-      </fieldset>
+        {% endfor %}
+      </div>
+      <div id="outlook-error" class="error-msg{% if errors.get('outlook') %} server-error{% endif %}">
+        <span role="img" aria-label="Error">✕</span> {{ errors.get('outlook', 'Select a rating from 0 to 10.') }}
+      </div>
+    </fieldset>
+  </div>
 
-      <fieldset class="scale-fieldset" aria-describedby="mental-speed-error">
-        <legend>Mental Speed or Decisiveness (0–10) <span aria-hidden="true">*</span></legend>
-        <div class="scale-grid">
-          {% for n in range(0, 11) %}
-          <div class="scale-option">
+  <!-- 9. Mental Speed or Decisiveness -->
+  <div class="card">
+    <fieldset aria-describedby="mental-speed-error">
+      <legend class="q-title">Mental Speed or Decisiveness <span class="req-star" aria-hidden="true">*</span></legend>
+      <div class="scale-ref" aria-hidden="true">
+        <div class="scale-ref-title">MENTAL SPEED OR DECISIVENESS</div>
+        <div class="scale-ref-bar grad-speed">
+          <div class="scale-ref-end light-text">
+            <strong>SLOW</strong>
+            Tired, unable to make decisions, sluggish thought, flat emotions
+          </div>
+          <div class="scale-ref-end right">
+            <strong>QUICK</strong>
+            Energetic, rapid thoughts, quick or impulsive decisions, intense emotions
+          </div>
+        </div>
+        <div class="scale-ref-ticks ticks-11">
+          <span>0</span>
+          <span></span>
+          <span></span>
+          <span></span>
+          <span class="baseline">4</span>
+          <span class="baseline">5</span>
+          <span class="baseline">6</span>
+          <span></span>
+          <span></span>
+          <span></span>
+          <span>10</span>
+        </div>
+      </div>
+      <div class="radio-scale scale-11">
+        {% for n in range(0, 11) %}
+        <div class="radio-option">
+          <label for="mental-speed-{{ n }}">
+            <span>{{ n }}</span>
             <input
               type="radio"
               id="mental-speed-{{ n }}"
@@ -248,88 +371,94 @@
               {% if form_values.mental_speed == n|string %}checked{% endif %}
               {% if n == 0 %}required{% endif %}
             >
-            <label for="mental-speed-{{ n }}">{{ n }}</label>
-          </div>
-          {% endfor %}
+          </label>
         </div>
-        <div id="mental-speed-error" class="error-msg{% if errors.get('mental_speed') %} server-error{% endif %}">
-          <span role="img" aria-label="Error">✕</span> {{ errors.get('mental_speed', 'Select a rating from 0 to 10.') }}
-        </div>
-      </fieldset>
+        {% endfor %}
+      </div>
+      <div id="mental-speed-error" class="error-msg{% if errors.get('mental_speed') %} server-error{% endif %}">
+        <span role="img" aria-label="Error">✕</span> {{ errors.get('mental_speed', 'Select a rating from 0 to 10.') }}
+      </div>
     </fieldset>
   </div>
 
+  <!-- 10. Symptoms -->
   <div class="card">
     <fieldset>
-      <legend>Symptoms &amp; Medication</legend>
-
-      <fieldset class="scale-fieldset">
-        <legend>Symptoms (optional)</legend>
-        <div class="checkbox-list">
-          {% for symptom in symptom_options %}
-          <div class="checkbox-item">
-            <input
-              type="checkbox"
-              id="symptom-{{ loop.index }}"
-              name="symptoms"
-              value="{{ symptom }}"
-              {% if symptom in form_values.symptoms %}checked{% endif %}
-            >
-            <label for="symptom-{{ loop.index }}">{{ symptom }}</label>
-          </div>
-          {% endfor %}
+      <legend class="q-title">Symptoms</legend>
+      <div class="checkbox-list">
+        {% for symptom in symptom_options %}
+        <div class="checkbox-item">
+          <input
+            type="checkbox"
+            id="symptom-{{ loop.index }}"
+            name="symptoms"
+            value="{{ symptom }}"
+            {% if symptom in form_values.symptoms %}checked{% endif %}
+          >
+          <label for="symptom-{{ loop.index }}">{{ symptom }}</label>
         </div>
-      </fieldset>
-
-      <div class="field">
-        <label for="symptoms_other">Other symptom (optional)</label>
+        {% endfor %}
+      </div>
+      <div class="other-row">
+        <label for="symptoms_other">Other:</label>
         <input
           type="text"
           id="symptoms_other"
           name="symptoms_other"
           value="{{ form_values.symptoms_other }}"
-          enterkeyhint="next"
-        >
-      </div>
-
-      <div class="field">
-        <label for="medication_change">Medication Change Today (optional)</label>
-        <input
-          type="text"
-          id="medication_change"
-          name="medication_change"
-          value="{{ form_values.medication_change }}"
+          placeholder="Your answer"
           enterkeyhint="next"
         >
       </div>
     </fieldset>
   </div>
 
+  <!-- 11. Medication Change Today -->
   <div class="card">
-    <fieldset>
-      <legend>Evening Reflection</legend>
-      <div class="field">
-        <label for="notes">Notes <span aria-hidden="true">*</span></label>
-        <span id="notes-hint" class="hint">At least three or four words about what happened today so you can remember the day when reviewing these entries.</span>
-        <textarea
-          id="notes"
-          name="notes"
-          rows="5"
-          required
-          enterkeyhint="enter"
-          aria-describedby="notes-hint"
-          aria-invalid="{{ 'true' if errors.get('notes') else 'false' }}"
-          data-error="notes-error"
-        >{{ form_values.notes }}</textarea>
-        <div id="notes-error" class="error-msg{% if errors.get('notes') %} server-error{% endif %}">
-          <span role="img" aria-label="Error">✕</span> {{ errors.get('notes', 'Enter reflection notes about today.') }}
-        </div>
-      </div>
-    </fieldset>
+    <div class="q-card-inner">
+      <label class="q-title" for="medication_change">Medication Change Today</label>
+      <input
+        type="text"
+        id="medication_change"
+        name="medication_change"
+        value="{{ form_values.medication_change }}"
+        placeholder="Your answer"
+        enterkeyhint="next"
+      >
+    </div>
   </div>
 
-  <button type="submit" id="submit-btn" class="btn btn-primary">Save &amp; Submit Reflection</button>
+  <!-- 12. Notes -->
+  <div class="card">
+    <div class="q-card-inner">
+      <label class="q-title" for="notes">Notes <span class="req-star" aria-hidden="true">*</span></label>
+      <span id="notes-hint" class="q-desc">At least three or four words about what happened today so you can remember the day when reviewing these entries.</span>
+      <textarea
+        id="notes"
+        name="notes"
+        rows="3"
+        placeholder="Your answer"
+        required
+        enterkeyhint="enter"
+        aria-describedby="notes-hint"
+        aria-invalid="{{ 'true' if errors.get('notes') else 'false' }}"
+        data-error="notes-error"
+      >{{ form_values.notes }}</textarea>
+      <div id="notes-error" class="error-msg{% if errors.get('notes') %} server-error{% endif %}">
+        <span role="img" aria-label="Error">✕</span> {{ errors.get('notes', 'Enter reflection notes about today.') }}
+      </div>
+    </div>
+  </div>
+
+  <div class="actions-row">
+    <button type="submit" id="submit-btn" class="btn btn-primary">Submit</button>
+    <button type="reset" class="btn btn-text">Clear form</button>
+  </div>
 </form>
+
+<footer class="form-footer">
+  <p>Saves to your private Google Sheet and submits to your doctor's form.</p>
+</footer>
 {% endblock %}
 
 {% block scripts %}
@@ -459,6 +588,19 @@
         syncAria(el, false);
       }
     }, true);
+
+    form.addEventListener('reset', () => {
+      setTimeout(() => {
+        form.querySelectorAll('input, textarea').forEach((el) => {
+          dirtyState.delete(el);
+          el.classList.remove('user-invalid-fallback', 'user-valid-fallback');
+          syncAria(el, false);
+        });
+        form.querySelectorAll('.error-msg.server-error').forEach((el) => {
+          el.classList.remove('server-error');
+        });
+      }, 0);
+    });
 
     form.addEventListener('submit', () => {
       if (form.checkValidity() && submitBtn) {

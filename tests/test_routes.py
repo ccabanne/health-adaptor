@@ -75,8 +75,11 @@ def test_index_renders_prefilled_biometrics_and_already_logged_banner(monkeypatc
     assert "Already logged" in resp.text
     assert "Sleep auto-filled" in resp.text
     assert "HRV auto-filled" in resp.text
-    assert "Anxiety (0–5)" in resp.text
-    assert "Mental Speed or Decisiveness (0–10)" in resp.text
+    assert "WORRY FREE" in resp.text
+    assert "UNAFFECTED BY OTHERS" in resp.text
+    assert "PESSIMISTIC" in resp.text
+    assert "SLOW" in resp.text
+    assert "Mental Speed or Decisiveness" in resp.text
     assert "Temperature Dysregulation" in resp.text
 
 
