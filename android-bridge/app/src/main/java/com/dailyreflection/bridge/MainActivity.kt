@@ -280,9 +280,9 @@ class MainActivity : ComponentActivity() {
                     val asleepMinutes = if (mainSleep.stages.isNotEmpty()) {
                         mainSleep.stages
                             .filter { it.stage !in awakeStages }
-                            .sumOf { Duration.between(it.startTime, it.endTime).toSeconds() } / 60.0
+                            .sumOf { Duration.between(it.startTime, it.endTime).seconds } / 60.0
                     } else {
-                        Duration.between(mainSleep.startTime, mainSleep.endTime).toSeconds() / 60.0
+                        Duration.between(mainSleep.startTime, mainSleep.endTime).seconds / 60.0
                     }
                     hoursSlept = String.format(Locale.US, "%.2f", asleepMinutes / 60.0)
                     hrvStart = mainSleep.startTime
