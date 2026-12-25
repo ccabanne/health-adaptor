@@ -1,0 +1,297 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from datetime import date
+
+import httpx
+from cryptography.fernet import Fernet
+from fastapi.testclient import TestClient
+
+from api import auth, index, insights, sheets
+
+SAMPLE_ROWS = [
+    sheets.SHEET_HEADERS,
+    [
+        "2026-12-01",
+        "23:30",
+        "07:00",
+        "7.0",
+        "42.0",
+        "3",
+        "2",
+        "5",
+        "6",
+        "Fatigue, Headache",
+        "Started 10mg",
+        "Tired morning",
+        "Yes",
+        "2026-12-01T20:10:00-08:00",
+        "60",
+        "65",
+        "80",
+        "20",
+        "92.0",
+        "0.30",
+        "15.0",
+        "97.0",
+        "6200",
+    ],
+    [
+        "2026-12-23",
+        "23:30",
+        "07:00",
+        "7.5",
+        "48.0",
+        "2",
+        "1",
+        "7",
+        "7",
+        "Fatigue",
+        "None",
+        "Good walk outside",
+        "Yes",
+        "2026-12-23T20:10:00-08:00",
+        "57",
+        "75",
+        "95",
+        "10",
+        "96.5",
+        "-0.05",
+        "14.1",
+        "97.8",
+        "9100",
+    ],
+    # Duplicate date on 2026-12-24; second row should win
+    [
+        "2026-12-24",
+        "00:30",
+        "08:00",
+        "6.0",
+        "40.0",
+        "4",
+        "3",
+        "4",
+        "5",
+        "Headache",
+        "",
+        "Old row",
+        "No",
+        "2026-12-24T19:00:00-08:00",
+        "", "", "", "", "", "", "", "", "",
+    ],
+    [
+        "2026-12-24",
+        "00:30",
+        "08:00",
+        "8.0",
+        "50.0",
+        "1",
+        "1",
+        "8",
+        "8",
+        "Fatigue",
+        "None",
+        "Rested after holiday",
+        "Yes",
+        "2026-12-24T20:10:00-08:00",
+        "55",
+        "85",
+        "105",
+        "8",
+        "98.0",
+        "-0.10",
+        "13.8",
+        "98.0",
+        "10200",
+    ],
+]
+
+
+def _setup_env(monkeypatch) -> tuple[TestClient, str]:
+    key = Fernet.generate_key().decode()
+    monkeypatch.setenv("SESSION_SECRET_KEY", key)
+    monkeypatch.setenv("OAUTH_REDIRECT_URI", "http://localhost:8000/auth/callback")
+    monkeypatch.setenv("ALLOWED_EMAIL", "owner@gmail.com")
+    monkeypatch.setenv("TIMEZONE", "America/Los_Angeles")
+    monkeypatch.setenv("SHEETS_WEBHOOK_URL", "https://script.google.com/macros/s/TEST/exec")
+    monkeypatch.setenv("SHEETS_WEBHOOK_SECRET", "wh-secret")
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("LLM_MODEL", "gemini-flash-latest")
+    monkeypatch.setenv("LLM_API_KEY", "test-gemini-key")
+    monkeypatch.setenv("DIGEST_CRON_SECRET", "cron-secret-xyz")
+
+    session = {
+        "mode": "bridge",
+        "email": "owner@gmail.com",
+        "expires_at": int(time.time()) + 3600,
+        "bridge_biometrics": {"date": "2026-12-24"},
+    }
+    client = TestClient(index.app, follow_redirects=False)
+    client.cookies.set(auth.COOKIE_NAME, auth.encrypt_session(session))
+    csrf = auth.generate_csrf_token("owner@gmail.com")
+    return client, csrf
+
+
+def test_parse_and_compute_trend_stats_with_circular_time():
+    entries = insights.parse_sheet_rows(SAMPLE_ROWS)
+    # Deduplicated to 3 dates
+    assert [e["date"] for e in entries] == ["2026-12-01", "2026-12-23", "2026-12-24"]
+    assert entries[-1]["notes"] == "Rested after holiday"
+
+    stats = insights.compute_trend_stats(entries, today=date(2026, 12, 24))
+    assert stats.entries_7d == 2
+    assert stats.entries_30d == 3
+    # Circular mean of 23:30 and 00:30 is 00:00
+    assert stats.avg_bedtime_7d == "00:00"
+    assert stats.symptoms_7d == [("Fatigue", 2)]
+    assert stats.symptoms_30d[0] == ("Fatigue", 3)
+    assert stats.med_changes == [{"date": "2026-12-01", "change": "Started 10mg"}]
+
+    metrics_by_key = {m.key: m for m in stats.metrics}
+    assert metrics_by_key["hours_slept"].avg_7d == 7.75
+    assert metrics_by_key["hours_slept"].avg_30d == 7.5
+    assert metrics_by_key["hours_slept"].delta == 0.25
+
+
+def test_generate_llm_summary_gemini_anthropic_openai():
+    seen: list[tuple[str, str, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.host, request.url.path, dict(request.headers)))
+        if request.url.host == "generativelanguage.googleapis.com":
+            return httpx.Response(
+                200,
+                json={"candidates": [{"content": {"parts": [{"text": "## Summary\n- Gemini OK"}]}}]},
+            )
+        if request.url.host == "api.anthropic.com":
+            return httpx.Response(
+                200,
+                json={"content": [{"type": "text", "text": "Claude OK"}]},
+            )
+        if request.url.host == "api.openai.com":
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": "OpenAI OK"}}]},
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+
+    async def _run():
+        async with httpx.AsyncClient(transport=transport) as client:
+            g = await insights.generate_llm_summary("sys", "usr", provider="gemini", api_key="gk", model="gemini-flash-latest", client=client)
+            a = await insights.generate_llm_summary("sys", "usr", provider="anthropic", api_key="ak", client=client)
+            o = await insights.generate_llm_summary("sys", "usr", provider="openai", api_key="ok", client=client)
+            return g, a, o
+
+    g, a, o = asyncio.run(_run())
+    assert g.text == "## Summary\n- Gemini OK"
+    assert g.error is None
+    assert "gemini-flash-latest:generateContent" in seen[0][1]
+    assert seen[0][2]["x-goog-api-key"] == "gk"
+    assert a.text == "Claude OK"
+    assert o.text == "OpenAI OK"
+
+
+def test_render_markdown_to_html_escapes_script_tags():
+    rendered = insights.render_markdown_to_html(
+        "## Heading\n- **Bold** item <script>alert(1)</script>\n\nPlain paragraph."
+    )
+    assert "<script>" not in rendered
+    assert "&lt;script&gt;" in rendered
+    assert "<h3>Heading</h3>" in rendered
+    assert "<li><strong>Bold</strong>" in rendered
+    assert "<p>Plain paragraph.</p>" in rendered
+
+
+def test_insights_get_and_generate_routes(monkeypatch):
+    client, csrf = _setup_env(monkeypatch)
+    saved_digests: list[list] = []
+
+    async def fake_read(limit=60, **kwargs):
+        return SAMPLE_ROWS, None
+
+    async def fake_llm(sys_prompt, usr_prompt, **kwargs):
+        return insights.LLMResult(
+            text="## 7-Day Snapshot vs. 30-Day Baseline\n- Sleep averaged 7.75h.",
+            provider="gemini",
+            model="gemini-flash-latest",
+        )
+
+    async def fake_append_digest(row_values, **kwargs):
+        saved_digests.append(row_values)
+        return True, None
+
+    monkeypatch.setattr(index.sheets, "read_reflections_via_webhook", fake_read)
+    monkeypatch.setattr(index.insights, "generate_llm_summary", fake_llm)
+    monkeypatch.setattr(index.sheets, "append_digest_via_webhook", fake_append_digest)
+
+    r_get = client.get("/insights")
+    assert r_get.status_code == 200
+    assert "7-Day vs. 30-Day Averages" in r_get.text
+    assert "gemini-flash-latest" in r_get.text
+
+    # Bad CSRF rejected
+    r_bad = client.post("/insights/generate", data={"csrf_token": "wrong"})
+    assert r_bad.status_code == 403
+
+    r_post = client.post(
+        "/insights/generate",
+        data={"csrf_token": csrf, "save_to_sheet": "1"},
+    )
+    assert r_post.status_code == 200
+    assert "Sleep averaged 7.75h." in r_post.text
+    assert "Digests" in r_post.text
+    assert len(saved_digests) == 1
+    assert saved_digests[0][1] == "on_demand"
+    assert saved_digests[0][2] == "gemini/gemini-flash-latest"
+
+
+def test_weekly_digest_auth_and_happy_path(monkeypatch):
+    client, _csrf = _setup_env(monkeypatch)
+    emails_sent: list[dict] = []
+    digests_saved: list[list] = []
+
+    async def fake_read(limit=60, **kwargs):
+        return SAMPLE_ROWS, None
+
+    async def fake_llm(sys_prompt, usr_prompt, **kwargs):
+        return insights.LLMResult(
+            text="## 7-Day Snapshot vs. 30-Day Baseline\n- Steady week.",
+            provider="gemini",
+            model="gemini-flash-latest",
+        )
+
+    async def fake_send_email(to_email, subject, body_text, body_html="", **kwargs):
+        emails_sent.append({"to": to_email, "subject": subject, "html": body_html})
+        return True, None
+
+    async def fake_append_digest(row_values, **kwargs):
+        digests_saved.append(row_values)
+        return True, None
+
+    monkeypatch.setattr(index.sheets, "read_reflections_via_webhook", fake_read)
+    monkeypatch.setattr(index.insights, "generate_llm_summary", fake_llm)
+    monkeypatch.setattr(index.sheets, "send_digest_email_via_webhook", fake_send_email)
+    monkeypatch.setattr(index.sheets, "append_digest_via_webhook", fake_append_digest)
+
+    # Unauthenticated cron rejected
+    r_unauth = client.post("/api/digest/weekly")
+    assert r_unauth.status_code == 401
+
+    r_ok = client.post(
+        "/api/digest/weekly",
+        headers={"Authorization": "Bearer cron-secret-xyz"},
+    )
+    assert r_ok.status_code == 200
+    body = r_ok.json()
+    assert body["ok"] is True
+    assert body["email_sent"] is True
+    assert body["digest_archived"] is True
+    assert body["model"] == "gemini/gemini-flash-latest"
+    assert emails_sent[0]["to"] == "owner@gmail.com"
+    assert "Weekly Digest" in emails_sent[0]["subject"]
+    assert len(digests_saved) == 1
+    assert digests_saved[0][1] == "weekly_sunday"

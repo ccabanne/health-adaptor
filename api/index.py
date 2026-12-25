@@ -13,10 +13,10 @@ from typing import Any, List, Optional
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Form, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
-from api import auth, forms, health, sheets
+from api import auth, forms, health, insights, sheets
 
 load_dotenv()
 
@@ -681,4 +681,201 @@ async def submit(
             "extra_metric_labels": EXTRA_METRIC_LABELS,
             "extra_metrics_count": extra_metrics_count,
         },
+    )
+
+
+async def _load_recent_rows(session: dict[str, Any]) -> tuple[list[list[str]], Optional[str]]:
+    if session.get("mode") == "bridge" or (
+        not session.get("sheets_access_token") and sheets.is_webhook_configured()
+    ):
+        return await sheets.read_reflections_via_webhook(limit=60)
+    if sheets.is_webhook_configured():
+        rows, err = await sheets.read_reflections_via_webhook(limit=60)
+        if not err:
+            return rows, None
+    if session.get("sheets_access_token"):
+        return await sheets.read_reflections(session["sheets_access_token"], limit=60)
+    return [], "Neither SHEETS_WEBHOOK_URL nor a Google Sheets token is available."
+
+
+@app.get("/insights", response_class=HTMLResponse)
+async def insights_page(
+    request: Request,
+    session: dict[str, Any] = Depends(auth.get_valid_session),
+) -> HTMLResponse:
+    today, _tz = health.get_local_date()
+    raw_rows, load_error = await _load_recent_rows(session)
+    entries = insights.parse_sheet_rows(raw_rows)
+    stats = insights.compute_trend_stats(entries, today=today)
+
+    return templates.TemplateResponse(
+        request=request,
+        name="insights.html",
+        context={
+            "email": session["email"],
+            "csrf_token": auth.generate_csrf_token(session["email"]),
+            "stats": stats,
+            "load_error": load_error,
+            "llm_error": None,
+            "summary_html": "",
+            "summary_md": "",
+            "model_label": "",
+            "digest_saved": None,
+            "digest_save_error": None,
+            "llm_provider": os.getenv("LLM_PROVIDER", "gemini").strip().lower(),
+            "llm_model": os.getenv("LLM_MODEL", "").strip()
+            or insights.DEFAULT_MODELS.get(
+                os.getenv("LLM_PROVIDER", "gemini").strip().lower(),
+                "gemini-flash-latest",
+            ),
+        },
+    )
+
+
+@app.post("/insights/generate", response_class=HTMLResponse)
+async def insights_generate(
+    request: Request,
+    csrf_token: str = Form(""),
+    save_to_sheet: str = Form(""),
+    session: dict[str, Any] = Depends(auth.get_valid_session),
+) -> HTMLResponse:
+    if not auth.verify_csrf_token(session["email"], csrf_token):
+        return HTMLResponse(
+            content="<h1>403 Forbidden</h1><p>Invalid CSRF token. Please reload the page and try again.</p>",
+            status_code=403,
+        )
+
+    today, _tz = health.get_local_date()
+    raw_rows, load_error = await _load_recent_rows(session)
+    entries = insights.parse_sheet_rows(raw_rows)
+    stats = insights.compute_trend_stats(entries, today=today)
+
+    summary_html = ""
+    summary_md = ""
+    model_label = ""
+    llm_error: Optional[str] = None
+    digest_saved: Optional[bool] = None
+    digest_save_error: Optional[str] = None
+
+    if not load_error:
+        sys_prompt, usr_prompt = insights.build_insights_prompt(stats, entries)
+        llm_res = await insights.generate_llm_summary(sys_prompt, usr_prompt)
+        model_label = f"{llm_res.provider}/{llm_res.model}" if llm_res.model else llm_res.provider
+        if llm_res.error:
+            llm_error = llm_res.error
+        else:
+            summary_md = llm_res.text
+            summary_html = insights.render_markdown_to_html(summary_md)
+            if save_to_sheet.lower() in {"1", "true", "yes", "on"}:
+                digest_row = [
+                    stats.as_of_date,
+                    "on_demand",
+                    model_label,
+                    f"{stats.entries_7d} / {stats.entries_30d}",
+                    summary_md,
+                    json.dumps(stats.to_snapshot_dict(), separators=(",", ":")),
+                ]
+                if sheets.is_webhook_configured():
+                    digest_saved, digest_save_error = await sheets.append_digest_via_webhook(
+                        digest_row
+                    )
+                elif session.get("sheets_access_token"):
+                    digest_saved, digest_save_error = await sheets.append_digest(
+                        session["sheets_access_token"],
+                        digest_row,
+                    )
+
+    return templates.TemplateResponse(
+        request=request,
+        name="insights.html",
+        context={
+            "email": session["email"],
+            "csrf_token": auth.generate_csrf_token(session["email"]),
+            "stats": stats,
+            "load_error": load_error,
+            "llm_error": llm_error,
+            "summary_html": summary_html,
+            "summary_md": summary_md,
+            "model_label": model_label,
+            "digest_saved": digest_saved,
+            "digest_save_error": digest_save_error,
+            "llm_provider": os.getenv("LLM_PROVIDER", "gemini").strip().lower(),
+            "llm_model": os.getenv("LLM_MODEL", "").strip()
+            or insights.DEFAULT_MODELS.get(
+                os.getenv("LLM_PROVIDER", "gemini").strip().lower(),
+                "gemini-flash-latest",
+            ),
+        },
+    )
+
+
+@app.post("/api/digest/weekly")
+async def weekly_digest(request: Request) -> JSONResponse:
+    expected_secret = os.getenv("DIGEST_CRON_SECRET", "").strip()
+    if not expected_secret:
+        return JSONResponse(
+            {"ok": False, "error": "DIGEST_CRON_SECRET is not configured."},
+            status_code=500,
+        )
+
+    auth_header = request.headers.get("authorization", "")
+    token = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+    if not token or not hmac.compare_digest(expected_secret, token):
+        return JSONResponse({"ok": False, "error": "Unauthorized"}, status_code=401)
+
+    if not sheets.is_webhook_configured():
+        return JSONResponse(
+            {"ok": False, "error": "SHEETS_WEBHOOK_URL is not configured."},
+            status_code=500,
+        )
+
+    raw_rows, read_err = await sheets.read_reflections_via_webhook(limit=60)
+    if read_err:
+        return JSONResponse({"ok": False, "error": read_err}, status_code=502)
+
+    today, _tz = health.get_local_date()
+    entries = insights.parse_sheet_rows(raw_rows)
+    stats = insights.compute_trend_stats(entries, today=today)
+    sys_prompt, usr_prompt = insights.build_insights_prompt(stats, entries)
+    llm_res = await insights.generate_llm_summary(sys_prompt, usr_prompt)
+    if llm_res.error:
+        return JSONResponse({"ok": False, "error": llm_res.error}, status_code=502)
+
+    model_label = f"{llm_res.provider}/{llm_res.model}"
+    subject, body_text, body_html = insights.build_digest_email(
+        stats,
+        llm_res.text,
+        model_label,
+    )
+
+    to_email = os.getenv("ALLOWED_EMAIL", "").strip()
+    email_sent, email_err = (
+        await sheets.send_digest_email_via_webhook(to_email, subject, body_text, body_html)
+        if to_email
+        else (False, "ALLOWED_EMAIL is not configured.")
+    )
+
+    digest_row = [
+        stats.as_of_date,
+        "weekly_sunday",
+        model_label,
+        f"{stats.entries_7d} / {stats.entries_30d}",
+        llm_res.text,
+        json.dumps(stats.to_snapshot_dict(), separators=(",", ":")),
+    ]
+    digest_saved, digest_err = await sheets.append_digest_via_webhook(digest_row)
+
+    return JSONResponse(
+        {
+            "ok": bool(email_sent or digest_saved),
+            "as_of_date": stats.as_of_date,
+            "entries_7d": stats.entries_7d,
+            "entries_30d": stats.entries_30d,
+            "model": model_label,
+            "email_sent": email_sent,
+            "email_error": email_err,
+            "digest_archived": digest_saved,
+            "digest_error": digest_err,
+        },
+        status_code=200 if (email_sent and digest_saved) else 207,
     )

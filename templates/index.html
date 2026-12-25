@@ -9,10 +9,13 @@
   <hr class="title-divider">
   <div class="account-row">
     <span class="account-meta">{{ email }} &middot; {{ date_str }}</span>
-    <form method="POST" action="/auth/logout">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <button type="submit" class="btn btn-text">Sign out</button>
-    </form>
+    <div style="display:flex;align-items:center;gap:0.25rem;">
+      <a href="/insights" class="btn btn-text">Insights</a>
+      <form method="POST" action="/auth/logout">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="btn btn-text">Sign out</button>
+      </form>
+    </div>
   </div>
   <hr class="title-divider">
   <p class="required-note">* Indicates required question</p>

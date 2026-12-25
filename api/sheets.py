@@ -38,6 +38,15 @@ SHEET_HEADERS: list[str] = [
     "Steps",
 ]
 
+DIGEST_HEADERS: list[str] = [
+    "Date",
+    "Type",
+    "Model",
+    "Entries (7d / 30d)",
+    "Summary",
+    "Metrics Snapshot JSON",
+]
+
 
 def _extract_error_message(resp: httpx.Response) -> str:
     try:
@@ -362,3 +371,211 @@ async def append_reflection_via_webhook(
     if err:
         return False, err
     return True, None
+
+
+async def read_reflections(
+    access_token: str,
+    limit: int = 60,
+    spreadsheet_id: str | None = None,
+    sheet_name: str | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> tuple[list[list[str]], str | None]:
+    sid, name = _get_sheet_config(spreadsheet_id, sheet_name)
+    if not sid:
+        return [], "Google Sheets SPREADSHEET_ID is not configured."
+
+    range_ref = _format_range(name, "A:W")
+    url = f"{SHEETS_API_BASE}/{sid}/values/{range_ref}"
+    headers = {"Authorization": f"Bearer {access_token}"}
+
+    try:
+        if client is not None:
+            resp = await client.get(url, headers=headers)
+        else:
+            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as owned_client:
+                resp = await owned_client.get(url, headers=headers)
+    except httpx.HTTPError as exc:
+        logger.warning("Sheets read failed: %s", exc)
+        return [], f"Network error reading Google Sheets: {exc}"
+
+    if resp.status_code != 200:
+        logger.warning("Sheets read returned status %s: %s", resp.status_code, resp.text[:2000])
+        return [], _extract_error_message(resp)
+
+    try:
+        values = resp.json().get("values") or []
+    except ValueError:
+        return [], "Invalid response while reading Google Sheets."
+
+    if not values:
+        return [], None
+    header_row = [str(c) for c in values[0]]
+    data_rows = [[str(c) for c in row] for row in values[1:]]
+    if limit > 0 and len(data_rows) > limit:
+        data_rows = data_rows[-limit:]
+    return [header_row, *data_rows], None
+
+
+async def read_reflections_via_webhook(
+    limit: int = 60,
+    webhook_url: str | None = None,
+    webhook_secret: str | None = None,
+    sheet_name: str | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> tuple[list[list[str]], str | None]:
+    _sid, name = _get_sheet_config(sheet_name=sheet_name)
+    secret = (
+        webhook_secret
+        if webhook_secret is not None
+        else os.getenv("SHEETS_WEBHOOK_SECRET", "")
+    )
+    payload = {
+        "action": "read",
+        "secret": secret,
+        "sheet_name": name,
+        "limit": limit,
+        "headers": SHEET_HEADERS,
+    }
+    data, err = await _post_webhook(payload, webhook_url=webhook_url, client=client)
+    if err or not data:
+        return [], err or "Could not read reflections via webhook."
+    headers_row = [str(c) for c in (data.get("headers") or [])]
+    rows = [[str(c) for c in row] for row in (data.get("rows") or [])]
+    if not headers_row:
+        return [], None
+    return [headers_row, *rows], None
+
+
+async def send_digest_email_via_webhook(
+    to_email: str,
+    subject: str,
+    body_text: str,
+    body_html: str = "",
+    webhook_url: str | None = None,
+    webhook_secret: str | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> tuple[bool, str | None]:
+    secret = (
+        webhook_secret
+        if webhook_secret is not None
+        else os.getenv("SHEETS_WEBHOOK_SECRET", "")
+    )
+    payload = {
+        "action": "send_email",
+        "secret": secret,
+        "to": to_email.strip(),
+        "subject": subject,
+        "body_text": body_text,
+        "body_html": body_html,
+    }
+    _data, err = await _post_webhook(payload, webhook_url=webhook_url, client=client)
+    if err:
+        return False, err
+    return True, None
+
+
+async def append_digest_via_webhook(
+    row_values: list[Any],
+    digest_sheet_name: str | None = None,
+    webhook_url: str | None = None,
+    webhook_secret: str | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> tuple[bool, str | None]:
+    tab_name = (
+        digest_sheet_name
+        if digest_sheet_name is not None
+        else os.getenv("DIGEST_SHEET_NAME", "Digests")
+    ).strip() or "Digests"
+    secret = (
+        webhook_secret
+        if webhook_secret is not None
+        else os.getenv("SHEETS_WEBHOOK_SECRET", "")
+    )
+    payload = {
+        "action": "append_digest",
+        "secret": secret,
+        "digest_sheet_name": tab_name,
+        "digest_headers": DIGEST_HEADERS,
+        "row": row_values,
+    }
+    _data, err = await _post_webhook(payload, webhook_url=webhook_url, client=client)
+    if err:
+        return False, err
+    return True, None
+
+
+async def append_digest(
+    access_token: str,
+    row_values: list[Any],
+    digest_sheet_name: str | None = None,
+    spreadsheet_id: str | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> tuple[bool, str | None]:
+    sid = (spreadsheet_id if spreadsheet_id is not None else os.getenv("SPREADSHEET_ID", "")).strip()
+    if not sid:
+        return False, "Google Sheets SPREADSHEET_ID is not configured."
+    tab_name = (
+        digest_sheet_name
+        if digest_sheet_name is not None
+        else os.getenv("DIGEST_SHEET_NAME", "Digests")
+    ).strip() or "Digests"
+
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "Content-Type": "application/json",
+    }
+
+    async def _run(http_client: httpx.AsyncClient) -> tuple[bool, str | None]:
+        # Create tab if missing
+        meta = await http_client.get(
+            f"{SHEETS_API_BASE}/{sid}",
+            headers={"Authorization": headers["Authorization"]},
+            params={"fields": "sheets(properties(sheetId,title))"},
+        )
+        if meta.status_code == 200:
+            titles = {
+                (s.get("properties") or {}).get("title")
+                for s in (meta.json().get("sheets") or [])
+            }
+            if tab_name not in titles:
+                await http_client.post(
+                    f"{SHEETS_API_BASE}/{sid}:batchUpdate",
+                    headers=headers,
+                    json={"requests": [{"addSheet": {"properties": {"title": tab_name}}}]},
+                )
+
+        # Ensure header row on Digests tab
+        hdr_range = _format_range(tab_name, "A1:F1")
+        hdr_get = await http_client.get(
+            f"{SHEETS_API_BASE}/{sid}/values/{hdr_range}",
+            headers={"Authorization": headers["Authorization"]},
+        )
+        if hdr_get.status_code == 200:
+            vals = hdr_get.json().get("values") or []
+            if not vals or [str(c).strip() for c in vals[0]] != DIGEST_HEADERS:
+                await http_client.put(
+                    f"{SHEETS_API_BASE}/{sid}/values/{hdr_range}",
+                    headers=headers,
+                    params={"valueInputOption": "USER_ENTERED"},
+                    json={"values": [DIGEST_HEADERS]},
+                )
+
+        append_range = _format_range(tab_name, "A:F")
+        resp = await http_client.post(
+            f"{SHEETS_API_BASE}/{sid}/values/{append_range}:append",
+            headers=headers,
+            params={"valueInputOption": "USER_ENTERED", "insertDataOption": "INSERT_ROWS"},
+            json={"values": [row_values]},
+        )
+        if 200 <= resp.status_code < 300:
+            return True, None
+        return False, _extract_error_message(resp)
+
+    try:
+        if client is not None:
+            return await _run(client)
+        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as owned_client:
+            return await _run(owned_client)
+    except httpx.HTTPError as exc:
+        logger.warning("Digest append failed: %s", exc)
+        return False, f"Network error saving digest to Google Sheets: {exc}"
