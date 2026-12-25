@@ -830,3 +830,70 @@ def test_insights_generate_falls_back_to_webhook_when_direct_fails_and_vice_vers
     assert resp.status_code == 200
     assert "Fallback OK." in resp.text
     assert webhook_digest_calls == 1
+
+
+def test_sparkline_svg_is_compact_constant_dom_and_valid_xml():
+    import re
+    import xml.etree.ElementTree as ET
+    from datetime import timedelta
+
+    start = date(2026, 11, 26)
+    end = date(2026, 12, 25)
+    series = [(start + timedelta(days=i), 6.0 + (i % 5) * 0.5) for i in range(30)]
+    med_dates = {
+        date(2026, 11, 20),  # out of window (excluded)
+        date(2026, 12, 1),
+        date(2026, 12, 10),
+        date(2026, 12, 20),
+    }
+
+    svg = insights.build_sparkline_svg(
+        series=series,
+        start_date=start,
+        end_date=end,
+        med_dates=med_dates,
+        label='Sleep & "HRV"',
+        width=128,
+        height=30,
+    )
+    root = ET.fromstring(svg)
+    assert root.tag == "svg"
+    all_elems = list(root.iter())
+    # Compact O(1) DOM: <svg>, <title>, single <path> for all med ticks, <polyline>, single terminal <circle>
+    assert len(all_elems) == 5
+    assert len(root.findall("title")) == 1
+    assert len(root.findall("circle")) == 1
+    assert len(root.findall("polyline")) == 1
+    paths = root.findall("path")
+    assert len(paths) == 1
+
+    title_text = root.findtext("title") or ""
+    assert 'Sleep & "HRV"' in title_text
+    assert "6–8" in title_text
+    assert "2026-12-01" in title_text
+    assert "2026-12-10" in title_text
+    assert "2026-12-20" in title_text
+    assert "2026-11-20" not in title_text
+
+    # Every M<x> coordinate in the combined med-change path stays within [0, width]
+    d_attr = paths[0].attrib["d"]
+    xs = [float(x) for x in re.findall(r"M([0-9.]+)", d_attr)]
+    assert len(xs) == 3
+    assert all(0.0 <= x <= 128.0 for x in xs)
+
+
+def test_insights_page_places_styles_in_head_not_body(monkeypatch):
+    client, _csrf = _setup_env(monkeypatch)
+
+    async def fake_read(limit=60, **kwargs):
+        return SAMPLE_ROWS, None
+
+    monkeypatch.setattr(index.sheets, "read_reflections_via_webhook", fake_read)
+
+    resp = client.get("/insights")
+    assert resp.status_code == 200
+    head_html, sep, body_html = resp.text.partition("</head>")
+    assert sep == "</head>"
+    assert ".stats-table" in head_html
+    assert ".sparkline" in head_html
+    assert "<style" not in body_html

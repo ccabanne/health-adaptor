@@ -494,6 +494,7 @@
     if (!form) return;
 
     const DRAFT_PREFIX = 'dr_draft_';
+    const DRAFT_DEBOUNCE_MS = 250;
     const dateInput = document.getElementById('date');
     const draftKey = () => `${DRAFT_PREFIX}${(dateInput && dateInput.value) || 'today'}`;
     const BIOMETRIC_FIELDS = ['bedtime', 'wake_time', 'hours_slept', 'hrv_ms'];
@@ -501,8 +502,22 @@
     const RADIO_FIELDS = ['anxiety', 'sensitivity', 'outlook', 'mental_speed'];
     const editedBiometrics = new Set();
 
+    const symptomInputs = Array.from(form.querySelectorAll('input[name="symptoms"]'));
+    const radioGroups = Object.fromEntries(
+      RADIO_FIELDS.map((name) => [name, Array.from(form.querySelectorAll(`input[name="${name}"]`))])
+    );
+
+    let saveTimer = null;
+    let draftDirty = false;
+    let lastSavedKey = null;
+    let lastSavedPayload = null;
+    let lastStatusMsg = draftStatus ? draftStatus.textContent : '';
+
     const setDraftStatus = (msg) => {
-      if (draftStatus) draftStatus.textContent = msg;
+      if (draftStatus && lastStatusMsg !== msg) {
+        lastStatusMsg = msg;
+        draftStatus.textContent = msg;
+      }
     };
 
     const pruneOldDrafts = (keepKey) => {
@@ -516,27 +531,53 @@
       } catch {}
     };
 
+    const buildDraftPayload = () => {
+      const draft = { editedBiometrics: Array.from(editedBiometrics) };
+      BIOMETRIC_FIELDS.forEach((name) => {
+        const el = form.elements.namedItem(name);
+        if (el && editedBiometrics.has(name)) draft[name] = el.value;
+      });
+      TEXT_FIELDS.forEach((name) => {
+        const el = form.elements.namedItem(name);
+        if (el) draft[name] = el.value;
+      });
+      RADIO_FIELDS.forEach((name) => {
+        const checked = radioGroups[name].find((el) => el.checked);
+        if (checked) draft[name] = checked.value;
+      });
+      const selectedSymptoms = [];
+      for (let i = 0; i < symptomInputs.length; i++) {
+        if (symptomInputs[i].checked) selectedSymptoms.push(symptomInputs[i].value);
+      }
+      draft.symptoms = selectedSymptoms;
+      return JSON.stringify(draft);
+    };
+
     const saveDraft = () => {
+      if (saveTimer !== null) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+      }
+      draftDirty = false;
       try {
-        const draft = { editedBiometrics: Array.from(editedBiometrics) };
-        BIOMETRIC_FIELDS.forEach((name) => {
-          const el = form.elements.namedItem(name);
-          if (el && editedBiometrics.has(name)) draft[name] = el.value;
-        });
-        TEXT_FIELDS.forEach((name) => {
-          const el = form.elements.namedItem(name);
-          if (el) draft[name] = el.value;
-        });
-        RADIO_FIELDS.forEach((name) => {
-          const checked = form.querySelector(`input[name="${name}"]:checked`);
-          if (checked) draft[name] = checked.value;
-        });
-        draft.symptoms = Array.from(
-          form.querySelectorAll('input[name="symptoms"]:checked')
-        ).map((el) => el.value);
-        localStorage.setItem(draftKey(), JSON.stringify(draft));
+        const key = draftKey();
+        const payload = buildDraftPayload();
+        if (key === lastSavedKey && payload === lastSavedPayload) return;
+        localStorage.setItem(key, payload);
+        lastSavedKey = key;
+        lastSavedPayload = payload;
         setDraftStatus('Draft saved');
       } catch {}
+    };
+
+    const scheduleDraftSave = () => {
+      draftDirty = true;
+      if (saveTimer !== null) clearTimeout(saveTimer);
+      saveTimer = setTimeout(saveDraft, DRAFT_DEBOUNCE_MS);
+    };
+
+    const flushDraft = () => {
+      if (draftDirty || saveTimer !== null) saveDraft();
     };
 
     const restoreDraft = () => {
@@ -567,7 +608,8 @@
         });
         RADIO_FIELDS.forEach((name) => {
           if (draft[name] !== undefined && draft[name] !== '') {
-            const target = form.querySelector(`input[name="${name}"][value="${CSS.escape(String(draft[name]))}"]`);
+            const targetValue = String(draft[name]);
+            const target = radioGroups[name].find((el) => el.value === targetValue);
             if (target) {
               target.checked = true;
               restored = true;
@@ -576,14 +618,18 @@
         });
         if (Array.isArray(draft.symptoms) && draft.symptoms.length > 0) {
           const wanted = new Set(draft.symptoms);
-          form.querySelectorAll('input[name="symptoms"]').forEach((el) => {
+          symptomInputs.forEach((el) => {
             if (wanted.has(el.value)) {
               el.checked = true;
               restored = true;
             }
           });
         }
-        if (restored) setDraftStatus('Restored unsaved draft');
+        if (restored) {
+          lastSavedKey = key;
+          lastSavedPayload = buildDraftPayload();
+          setDraftStatus('Restored unsaved draft');
+        }
       } catch {}
     };
 
@@ -692,7 +738,7 @@
       if (el.name && BIOMETRIC_FIELDS.includes(el.name)) {
         editedBiometrics.add(el.name);
       }
-      saveDraft();
+      scheduleDraftSave();
       if (!supportsUserInvalid && el.checkValidity) {
         const state = dirtyState.get(el) || { interacted: false, blurred: false };
         state.interacted = true;
@@ -711,6 +757,11 @@
       saveDraft();
     });
 
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') flushDraft();
+    });
+    window.addEventListener('pagehide', flushDraft);
+
     form.addEventListener('invalid', (e) => {
       const el = e.target;
       announced.add(el);
@@ -723,6 +774,13 @@
     }, true);
 
     form.addEventListener('reset', () => {
+      if (saveTimer !== null) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+      }
+      draftDirty = false;
+      lastSavedKey = null;
+      lastSavedPayload = null;
       try { localStorage.removeItem(draftKey()); } catch {}
       editedBiometrics.clear();
       setDraftStatus('');
@@ -739,6 +797,7 @@
     });
 
     form.addEventListener('submit', () => {
+      flushDraft();
       if (form.checkValidity() && submitBtn) {
         submitBtn.disabled = true;
         submitBtn.textContent = 'Submitting...';

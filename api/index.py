@@ -9,14 +9,17 @@ import os
 import re
 import secrets
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, AsyncIterator, List, Optional
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Form, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
+from starlette.middleware.gzip import GZipMiddleware
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from api import auth, forms, health, http_client, insights, sheets
 
@@ -43,8 +46,6 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         await http_client.close_shared_client()
 
 
-app = FastAPI(title="Daily Reflection Helper", lifespan=_lifespan)
-
 _VERIFIED_SHEET_HEADERS: dict[tuple[str, str], float] = {}
 _VERIFIED_HEADERS_TTL_SECONDS = 3600.0
 
@@ -63,6 +64,121 @@ def _is_sheet_network_or_config_error(warning: Optional[str]) -> bool:
         or "timeout" in lower
         or "not configured" in lower
     )
+
+
+_STATIC_CACHE_CONTROL = "public, max-age=86400"
+
+
+@dataclass(frozen=True)
+class _StaticAsset:
+    body: bytes
+    media_type: str
+    etag: str
+    headers: dict[str, str]
+
+
+def _make_static_asset(body: bytes, media_type: str) -> _StaticAsset:
+    etag = f'"{hashlib.sha256(body).hexdigest()[:16]}"'
+    return _StaticAsset(
+        body=body,
+        media_type=media_type,
+        etag=etag,
+        headers={
+            "Cache-Control": _STATIC_CACHE_CONTROL,
+            "ETag": etag,
+        },
+    )
+
+
+def _etag_matches(if_none_match: Optional[str], etag: str) -> bool:
+    if not if_none_match:
+        return False
+    raw = if_none_match.strip()
+    if raw == "*":
+        return True
+    target = etag[2:] if etag.startswith("W/") else etag
+    for candidate in raw.split(","):
+        token = candidate.strip()
+        if token.startswith("W/"):
+            token = token[2:]
+        if token == target:
+            return True
+    return False
+
+
+def _serve_static_asset(request: Request, asset: _StaticAsset) -> Response:
+    if _etag_matches(request.headers.get("if-none-match"), asset.etag):
+        return Response(status_code=304, headers=asset.headers)
+    return Response(content=asset.body, media_type=asset.media_type, headers=asset.headers)
+
+
+_MANIFEST_BYTES = json.dumps(
+    {
+        "name": "Daily Reflection",
+        "short_name": "Reflection",
+        "start_url": "/",
+        "display": "standalone",
+        "background_color": "#eef1e9",
+        "theme_color": "#577023",
+        "icons": [
+            {
+                "src": "/icon.svg",
+                "sizes": "any",
+                "type": "image/svg+xml",
+                "purpose": "any maskable",
+            },
+            {
+                "src": "/icon-192.png",
+                "sizes": "192x192",
+                "type": "image/png",
+            },
+            {
+                "src": "/icon-512.png",
+                "sizes": "512x512",
+                "type": "image/png",
+            },
+        ],
+    },
+    separators=(",", ":"),
+).encode("utf-8")
+
+_STATIC_MANIFEST = _make_static_asset(_MANIFEST_BYTES, "application/manifest+json")
+_STATIC_ICON_SVG = _make_static_asset(ICON_SVG.encode("utf-8"), "image/svg+xml")
+_STATIC_ICON_192 = _make_static_asset((ASSETS_DIR / "icon-192.png").read_bytes(), "image/png")
+_STATIC_ICON_512 = _make_static_asset((ASSETS_DIR / "icon-512.png").read_bytes(), "image/png")
+
+
+class PersistRefreshedSessionMiddleware:
+    """Pure ASGI middleware that appends Set-Cookie only when OAuth tokens refreshed."""
+
+    def __init__(self, asgi_app: ASGIApp) -> None:
+        self.app = asgi_app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_wrapper(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                state = scope.get("state")
+                refreshed = state.get("refreshed_session") if isinstance(state, dict) else None
+                if refreshed:
+                    cookie_resp = Response()
+                    auth.set_session_cookie(cookie_resp, refreshed)
+                    raw_headers = list(message.get("headers", ()))
+                    for name, value in cookie_resp.raw_headers:
+                        if name == b"set-cookie":
+                            raw_headers.append((name, value))
+                    message = {**message, "headers": raw_headers}
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
+
+
+app = FastAPI(title="Daily Reflection Helper", lifespan=_lifespan)
+app.add_middleware(PersistRefreshedSessionMiddleware)
+app.add_middleware(GZipMiddleware, minimum_size=500)
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
@@ -117,80 +233,30 @@ async def handle_auth_redirect(
     return response
 
 
-@app.middleware("http")
-async def persist_refreshed_session(request: Request, call_next: Any) -> Any:
-    response = await call_next(request)
-    refreshed = getattr(request.state, "refreshed_session", None)
-    if refreshed:
-        auth.set_session_cookie(response, refreshed)
-    return response
-
-
 @app.get("/healthz")
 async def healthz() -> dict[str, str]:
     return {"status": "ok"}
 
 
 @app.get("/manifest.webmanifest")
-async def pwa_manifest() -> JSONResponse:
-    return JSONResponse(
-        content={
-            "name": "Daily Reflection",
-            "short_name": "Reflection",
-            "start_url": "/",
-            "display": "standalone",
-            "background_color": "#eef1e9",
-            "theme_color": "#577023",
-            "icons": [
-                {
-                    "src": "/icon.svg",
-                    "sizes": "any",
-                    "type": "image/svg+xml",
-                    "purpose": "any maskable",
-                },
-                {
-                    "src": "/icon-192.png",
-                    "sizes": "192x192",
-                    "type": "image/png",
-                },
-                {
-                    "src": "/icon-512.png",
-                    "sizes": "512x512",
-                    "type": "image/png",
-                },
-            ],
-        },
-        media_type="application/manifest+json",
-        headers={"Cache-Control": "public, max-age=86400"},
-    )
+async def pwa_manifest(request: Request) -> Response:
+    return _serve_static_asset(request, _STATIC_MANIFEST)
 
 
 @app.get("/icon.svg")
 @app.get("/favicon.ico")
-async def icon_svg() -> Response:
-    return Response(
-        content=ICON_SVG,
-        media_type="image/svg+xml",
-        headers={"Cache-Control": "public, max-age=86400"},
-    )
+async def icon_svg(request: Request) -> Response:
+    return _serve_static_asset(request, _STATIC_ICON_SVG)
 
 
 @app.get("/icon-192.png")
-async def icon_192() -> FileResponse:
-    return FileResponse(
-        path=ASSETS_DIR / "icon-192.png",
-        media_type="image/png",
-        headers={"Cache-Control": "public, max-age=86400"},
-    )
+async def icon_192(request: Request) -> Response:
+    return _serve_static_asset(request, _STATIC_ICON_192)
 
 
 @app.get("/icon-512.png")
-async def icon_512() -> FileResponse:
-    return FileResponse(
-        path=ASSETS_DIR / "icon-512.png",
-        media_type="image/png",
-        headers={"Cache-Control": "public, max-age=86400"},
-    )
+async def icon_512(request: Request) -> Response:
+    return _serve_static_asset(request, _STATIC_ICON_512)
 
 
 @app.get("/auth/login")

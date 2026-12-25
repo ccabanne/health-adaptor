@@ -268,34 +268,43 @@ def build_sparkline_svg(
         ratio = (v - min_v) / val_span
         return round(pad_y + (1.0 - ratio) * usable_h, 1)
 
+    points = [(_x(d), _y(v), d, v) for d, v in sorted(series, key=lambda item: item[0])]
+    in_window_meds = sorted(md for md in med_dates if start_date <= md <= end_date)
+    latest_x, latest_y, latest_d, latest_v = points[-1]
+
+    title_parts = [
+        f"{label} 30-day trend: range {min_v:g}–{max_v:g}, latest {latest_v:g} ({latest_d.isoformat()})"
+    ]
+    if in_window_meds:
+        title_parts.append(
+            "Medication change: " + ", ".join(md.isoformat() for md in in_window_meds)
+        )
+    escaped_label = html.escape(label)
+    escaped_title = html.escape("; ".join(title_parts))
+
     parts: list[str] = [
         f'<svg class="sparkline" width="{width}" height="{height}" viewBox="0 0 {width} {height}" '
-        f'role="img" aria-label="{html.escape(label)} 30-day trend">'
+        f'role="img" aria-label="{escaped_label} 30-day trend">',
+        f"<title>{escaped_title}</title>",
     ]
 
-    for md in sorted(med_dates):
-        if start_date <= md <= end_date:
-            mx = _x(md)
-            parts.append(
-                f'<line x1="{mx}" y1="1" x2="{mx}" y2="{height - 1}" '
-                f'stroke="#b36b00" stroke-width="1.25" stroke-dasharray="2,2">'
-                f'<title>Medication change: {md.isoformat()}</title></line>'
-            )
+    if in_window_meds:
+        med_path = "".join(f"M{_x(md)} 1V{height - 1}" for md in in_window_meds)
+        parts.append(
+            f'<path d="{med_path}" fill="none" stroke="#b36b00" '
+            f'stroke-width="1.25" stroke-dasharray="2,2"/>'
+        )
 
-    points = [(_x(d), _y(v), d, v) for d, v in sorted(series, key=lambda item: item[0])]
     if len(points) >= 2:
         poly = " ".join(f"{x},{y}" for x, y, _, _ in points)
         parts.append(
             f'<polyline points="{poly}" fill="none" stroke="var(--primary)" '
-            f'stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" />'
+            f'stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>'
         )
 
-    for idx, (x, y, d, v) in enumerate(points):
-        r = "2.8" if idx == len(points) - 1 else "1.8"
-        parts.append(
-            f'<circle cx="{x}" cy="{y}" r="{r}" fill="var(--primary)">'
-            f'<title>{d.isoformat()}: {v:g}</title></circle>'
-        )
+    parts.append(
+        f'<circle cx="{latest_x}" cy="{latest_y}" r="2.8" fill="var(--primary)"/>'
+    )
 
     parts.append("</svg>")
     return "".join(parts)

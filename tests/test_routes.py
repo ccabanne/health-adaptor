@@ -351,3 +351,163 @@ def test_index_short_circuits_check_already_logged_when_ensure_headers_network_f
     assert check_called is False
     assert "Network error updating Google Sheets headers" in resp.text
     index.clear_verified_sheet_headers_cache()
+
+
+def test_static_pwa_assets_preloaded_with_etag_and_304_not_modified():
+    client = TestClient(index.app)
+    for path in (
+        "/manifest.webmanifest",
+        "/icon.svg",
+        "/favicon.ico",
+        "/icon-192.png",
+        "/icon-512.png",
+    ):
+        r1 = client.get(path)
+        assert r1.status_code == 200, path
+        etag = r1.headers.get("etag")
+        assert etag and etag.startswith('"') and etag.endswith('"'), path
+        assert r1.headers.get("cache-control") == "public, max-age=86400", path
+
+        # Exact strong ETag -> 304 Not Modified with empty body
+        r_exact = client.get(path, headers={"If-None-Match": etag})
+        assert r_exact.status_code == 304, path
+        assert r_exact.content == b""
+        assert r_exact.headers.get("etag") == etag
+        assert r_exact.headers.get("cache-control") == "public, max-age=86400"
+        assert "content-encoding" not in r_exact.headers
+
+        # Weak ETag comparison (RFC 9110 §13.1.2) -> 304
+        r_weak = client.get(path, headers={"If-None-Match": f"W/{etag}"})
+        assert r_weak.status_code == 304, path
+        assert r_weak.content == b""
+
+        # Multi-tag list -> 304
+        r_list = client.get(path, headers={"If-None-Match": f'"other-tag", {etag}'})
+        assert r_list.status_code == 304, path
+
+        # Wildcard -> 304
+        r_star = client.get(path, headers={"If-None-Match": "*"})
+        assert r_star.status_code == 304, path
+
+        # Stale ETag -> 200 full body
+        r_stale = client.get(path, headers={"If-None-Match": '"stale-etag"'})
+        assert r_stale.status_code == 200, path
+        assert r_stale.content == r1.content
+
+
+def test_gzip_compression_on_html_and_skips_small_responses(monkeypatch):
+    client, _csrf = _authed_client(monkeypatch)
+
+    async def fake_biometrics(access_token, tz_name=None, target_date=None, client=None):
+        return health.BiometricsResult(date_str="2026-12-24")
+
+    async def fake_ensure_headers(access_token, **kwargs):
+        return True, None
+
+    async def fake_check_logged(access_token, today_str, **kwargs):
+        return False, None
+
+    monkeypatch.setattr(index.health, "fetch_biometrics", fake_biometrics)
+    monkeypatch.setattr(index.sheets, "ensure_headers", fake_ensure_headers)
+    monkeypatch.setattr(index.sheets, "check_already_logged", fake_check_logged)
+
+    resp_html = client.get("/", headers={"Accept-Encoding": "gzip"})
+    assert resp_html.status_code == 200
+    assert resp_html.headers.get("content-encoding") == "gzip"
+    assert "accept-encoding" in resp_html.headers.get("vary", "").lower()
+
+    # Small /healthz JSON (< 500 bytes) should not be gzipped
+    resp_small = client.get("/healthz", headers={"Accept-Encoding": "gzip"})
+    assert resp_small.status_code == 200
+    assert "content-encoding" not in resp_small.headers
+
+
+def test_index_draft_autosave_debounces_and_flushes_on_lifecycle_events(monkeypatch):
+    client, _csrf = _authed_client(monkeypatch)
+
+    async def fake_biometrics(access_token, tz_name=None, target_date=None, client=None):
+        return health.BiometricsResult(date_str="2026-12-24")
+
+    async def fake_ensure_headers(access_token, **kwargs):
+        return True, None
+
+    async def fake_check_logged(access_token, today_str, **kwargs):
+        return False, None
+
+    monkeypatch.setattr(index.health, "fetch_biometrics", fake_biometrics)
+    monkeypatch.setattr(index.sheets, "ensure_headers", fake_ensure_headers)
+    monkeypatch.setattr(index.sheets, "check_already_logged", fake_check_logged)
+
+    resp = client.get("/")
+    assert resp.status_code == 200
+    html_text = resp.text
+    assert "DRAFT_DEBOUNCE_MS" in html_text
+    assert "scheduleDraftSave" in html_text
+    assert "flushDraft" in html_text
+    assert "visibilitychange" in html_text
+    assert "pagehide" in html_text
+    assert "lastSavedPayload" in html_text
+    assert "lastStatusMsg" in html_text
+
+
+def test_pure_asgi_session_middleware_replaces_base_http_and_works_with_gzip(monkeypatch):
+    from starlette.middleware.base import BaseHTTPMiddleware
+    from starlette.middleware.gzip import GZipMiddleware
+
+    middleware_classes = [m.cls for m in index.app.user_middleware]
+    assert BaseHTTPMiddleware not in middleware_classes
+    assert index.PersistRefreshedSessionMiddleware in middleware_classes
+    assert GZipMiddleware in middleware_classes
+
+    # Verify refreshed session Set-Cookie survives gzipped response end-to-end
+    key = Fernet.generate_key().decode()
+    monkeypatch.setenv("SESSION_SECRET_KEY", key)
+    monkeypatch.setenv("OAUTH_REDIRECT_URI", "http://localhost:8000/auth/callback")
+    monkeypatch.setenv("ALLOWED_EMAIL", "owner@gmail.com")
+    monkeypatch.setenv("TIMEZONE", "America/Los_Angeles")
+
+    now = int(time.time())
+    session = {
+        "email": "owner@gmail.com",
+        "health_access_token": "old-h",
+        "health_refresh_token": "h-ref",
+        "health_expires_at": now + 10,  # triggers refresh
+        "sheets_access_token": "valid-s",
+        "sheets_refresh_token": "s-ref",
+        "sheets_expires_at": now + 3600,
+    }
+
+    async def fake_refresh(refresh_token, client=None):
+        return {"access_token": "refreshed-h", "expires_in": 3600}
+
+    async def fake_biometrics(access_token, tz_name=None, target_date=None, client=None):
+        assert access_token == "refreshed-h"
+        return health.BiometricsResult(date_str="2026-12-24")
+
+    async def fake_ensure_headers(access_token, **kwargs):
+        return True, None
+
+    async def fake_check_logged(access_token, today_str, **kwargs):
+        return False, None
+
+    monkeypatch.setattr(auth, "refresh_access_token", fake_refresh)
+    monkeypatch.setattr(index.health, "fetch_biometrics", fake_biometrics)
+    monkeypatch.setattr(index.sheets, "ensure_headers", fake_ensure_headers)
+    monkeypatch.setattr(index.sheets, "check_already_logged", fake_check_logged)
+
+    client = TestClient(index.app, follow_redirects=False)
+    client.cookies.set(auth.COOKIE_NAME, auth.encrypt_session(session))
+    resp = client.get("/", headers={"Accept-Encoding": "gzip"})
+    assert resp.status_code == 200
+    assert resp.headers.get("content-encoding") == "gzip"
+    assert auth.COOKIE_NAME in resp.cookies
+    updated = auth.decrypt_session(resp.cookies[auth.COOKIE_NAME])
+    assert updated["health_access_token"] == "refreshed-h"
+    assert updated["sheets_access_token"] == "valid-s"
+
+    # Non-refreshed follow-up request does not emit Set-Cookie
+    client2 = TestClient(index.app, follow_redirects=False)
+    client2.cookies.set(auth.COOKIE_NAME, resp.cookies[auth.COOKIE_NAME])
+    resp2 = client2.get("/", headers={"Accept-Encoding": "gzip"})
+    assert resp2.status_code == 200
+    assert "set-cookie" not in resp2.headers
