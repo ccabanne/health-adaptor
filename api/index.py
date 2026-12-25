@@ -1,0 +1,423 @@
+from __future__ import annotations
+
+import asyncio
+import hmac
+import re
+import secrets
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any, List, Optional
+
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, Form, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.templating import Jinja2Templates
+
+from api import auth, forms, health, sheets
+
+load_dotenv()
+
+TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "templates"
+templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+
+app = FastAPI(title="Daily Reflection Helper")
+
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+SYMPTOM_OPTIONS: list[str] = [
+    "Nausea",
+    "Muscle Twitching",
+    "Palpitations",
+    "Fatigue",
+    "Apathy",
+    "Lack of Pleasure",
+    "Heart Rate Variability",
+    "Low Appetite",
+    "Headache",
+    "Sweating",
+    "Temperature Dysregulation",
+]
+
+
+@app.exception_handler(auth.AuthRedirectError)
+async def handle_auth_redirect(
+    request: Request,
+    exc: auth.AuthRedirectError,
+) -> RedirectResponse:
+    response = RedirectResponse(url="/auth/login", status_code=303)
+    if exc.clear_cookie:
+        auth.clear_session_cookie(response)
+    return response
+
+
+@app.middleware("http")
+async def persist_refreshed_session(request: Request, call_next: Any) -> Any:
+    response = await call_next(request)
+    refreshed = getattr(request.state, "refreshed_session", None)
+    if refreshed:
+        auth.set_session_cookie(response, refreshed)
+    return response
+
+
+@app.get("/healthz")
+async def healthz() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/auth/login")
+async def login() -> RedirectResponse:
+    state = secrets.token_urlsafe(32)
+    auth_url = auth.build_google_auth_url(state=state)
+    response = RedirectResponse(url=auth_url, status_code=302)
+    response.set_cookie(
+        key=auth.OAUTH_STATE_COOKIE,
+        value=state,
+        max_age=600,
+        httponly=True,
+        secure=auth.is_secure_cookie(),
+        samesite="lax",
+        path="/",
+    )
+    return response
+
+
+@app.get("/auth/callback")
+async def auth_callback(
+    request: Request,
+    code: Optional[str] = None,
+    state: Optional[str] = None,
+    error: Optional[str] = None,
+) -> Any:
+    if error:
+        return HTMLResponse(
+            content=f"<h1>Authentication Cancelled</h1><p>{error}</p><p><a href='/auth/login'>Try again</a></p>",
+            status_code=400,
+        )
+
+    expected_state = request.cookies.get(auth.OAUTH_STATE_COOKIE)
+    if not state or not expected_state or not hmac.compare_digest(state, expected_state):
+        return HTMLResponse(
+            content="<h1>Invalid OAuth State</h1><p>Please try signing in again.</p><p><a href='/auth/login'>Sign in</a></p>",
+            status_code=400,
+        )
+
+    if not code:
+        return HTMLResponse(
+            content="<h1>Missing Authorization Code</h1><p><a href='/auth/login'>Try again</a></p>",
+            status_code=400,
+        )
+
+    tokens = await auth.exchange_code_for_tokens(code)
+    access_token = tokens.get("access_token")
+    if not access_token:
+        return HTMLResponse(
+            content="<h1>Token Exchange Failed</h1><p>No access token returned.</p>",
+            status_code=502,
+        )
+
+    userinfo = await auth.fetch_userinfo(access_token)
+    email = userinfo.get("email", "")
+    if not auth.is_email_allowed(email):
+        denied = HTMLResponse(
+            content="<h1>403 Forbidden</h1><p>This Google account is not authorized to use this app.</p>",
+            status_code=403,
+        )
+        denied.delete_cookie(key=auth.OAUTH_STATE_COOKIE, path="/")
+        return denied
+
+    expires_in = int(tokens.get("expires_in", 3600))
+    session_data = {
+        "email": email,
+        "access_token": access_token,
+        "refresh_token": tokens.get("refresh_token", ""),
+        "expires_at": int(time.time() + expires_in),
+    }
+
+    response = RedirectResponse(url="/", status_code=303)
+    auth.set_session_cookie(response, session_data)
+    response.delete_cookie(
+        key=auth.OAUTH_STATE_COOKIE,
+        path="/",
+        httponly=True,
+        secure=auth.is_secure_cookie(),
+        samesite="lax",
+    )
+    return response
+
+
+@app.post("/auth/logout")
+async def logout() -> HTMLResponse:
+    response = HTMLResponse(
+        content=(
+            "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+            "<title>Signed Out</title></head>"
+            "<body style='font-family:system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding:0 1rem;'>"
+            "<h1>Signed Out</h1>"
+            "<p>Your session cookie has been cleared.</p>"
+            "<p><a href='/auth/login'>Sign in with Google</a></p>"
+            "</body></html>"
+        ),
+        status_code=200,
+    )
+    auth.clear_session_cookie(response)
+    return response
+
+
+@app.get("/", response_class=HTMLResponse)
+async def index(
+    request: Request,
+    session: dict[str, Any] = Depends(auth.get_valid_session),
+) -> HTMLResponse:
+    today, _tz = health.get_local_date()
+    today_str = today.isoformat()
+    access_token = session["access_token"]
+
+    biometrics, (already_logged, sheets_warning) = await asyncio.gather(
+        health.fetch_biometrics(access_token, target_date=today),
+        sheets.check_already_logged(access_token, today_str),
+    )
+
+    warnings = list(biometrics.warnings)
+    if sheets_warning:
+        warnings.append(sheets_warning)
+
+    form_values = {
+        "date": biometrics.date_str,
+        "bedtime": biometrics.bedtime or "",
+        "wake_time": biometrics.wake_time or "",
+        "hours_slept": f"{biometrics.hours_slept:.2f}" if biometrics.hours_slept is not None else "",
+        "hrv_ms": f"{biometrics.hrv_ms:.1f}" if biometrics.hrv_ms is not None else "",
+        "anxiety": "",
+        "sensitivity": "",
+        "outlook": "",
+        "mental_speed": "",
+        "symptoms": [],
+        "symptoms_other": "",
+        "medication_change": "",
+        "notes": "",
+    }
+
+    return templates.TemplateResponse(
+        request=request,
+        name="index.html",
+        context={
+            "date_str": today_str,
+            "email": session["email"],
+            "csrf_token": auth.generate_csrf_token(session["email"]),
+            "already_logged": already_logged,
+            "warnings": warnings,
+            "errors": {},
+            "sleep_autofilled": biometrics.sleep_autofilled,
+            "hrv_autofilled": biometrics.hrv_autofilled,
+            "symptom_options": SYMPTOM_OPTIONS,
+            "form_values": form_values,
+        },
+    )
+
+
+def _validate_scale(
+    raw_value: str,
+    label: str,
+    min_val: int,
+    max_val: int,
+) -> tuple[str, Optional[str]]:
+    text = raw_value.strip()
+    if text == "":
+        return "", f"Select a rating for {label} ({min_val}–{max_val})."
+    try:
+        num = int(text)
+    except ValueError:
+        return text, f"{label} must be a whole number between {min_val} and {max_val}."
+    if not (min_val <= num <= max_val):
+        return text, f"{label} must be between {min_val} and {max_val}."
+    return str(num), None
+
+
+def _validate_submission(
+    date_val: str,
+    bedtime: str,
+    wake_time: str,
+    hours_slept: str,
+    hrv_ms: str,
+    anxiety: str,
+    sensitivity: str,
+    outlook: str,
+    mental_speed: str,
+    symptoms: list[str],
+    symptoms_other: str,
+    medication_change: str,
+    notes: str,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    errors: dict[str, str] = {}
+    allowed_symptoms = set(SYMPTOM_OPTIONS)
+    cleaned_symptoms: list[str] = []
+    seen: set[str] = set()
+    for item in symptoms:
+        text = item.strip()
+        if text in allowed_symptoms and text not in seen:
+            cleaned_symptoms.append(text)
+            seen.add(text)
+
+    cleaned: dict[str, Any] = {
+        "date": date_val.strip(),
+        "bedtime": bedtime.strip(),
+        "wake_time": wake_time.strip(),
+        "hours_slept": hours_slept.strip(),
+        "hrv_ms": hrv_ms.strip(),
+        "anxiety": anxiety.strip(),
+        "sensitivity": sensitivity.strip(),
+        "outlook": outlook.strip(),
+        "mental_speed": mental_speed.strip(),
+        "symptoms": cleaned_symptoms,
+        "symptoms_other": symptoms_other.strip(),
+        "medication_change": medication_change.strip(),
+        "notes": notes.strip(),
+    }
+
+    if not _DATE_RE.match(cleaned["date"]):
+        errors["date"] = "Enter a valid date in YYYY-MM-DD format."
+    if not _TIME_RE.match(cleaned["bedtime"]):
+        errors["bedtime"] = "Enter a valid bedtime in HH:MM format."
+    if not _TIME_RE.match(cleaned["wake_time"]):
+        errors["wake_time"] = "Enter a valid wake time in HH:MM format."
+
+    try:
+        hours_float = float(cleaned["hours_slept"])
+        if not (0.0 <= hours_float <= 24.0):
+            errors["hours_slept"] = "Hours slept must be between 0 and 24."
+        else:
+            cleaned["hours_slept"] = f"{round(hours_float, 2):.2f}"
+    except ValueError:
+        errors["hours_slept"] = "Enter a numeric value for hours slept."
+
+    if cleaned["hrv_ms"]:
+        try:
+            hrv_float = float(cleaned["hrv_ms"])
+            if not (0.0 <= hrv_float <= 500.0):
+                errors["hrv_ms"] = "HRV must be between 0 and 500 ms."
+            else:
+                cleaned["hrv_ms"] = f"{round(hrv_float, 1):.1f}"
+        except ValueError:
+            errors["hrv_ms"] = "Enter a numeric value for HRV (ms)."
+
+    for key, label, hi in (
+        ("anxiety", "Anxiety", 5),
+        ("sensitivity", "Sensitivity", 5),
+        ("outlook", "Outlook", 10),
+        ("mental_speed", "Mental Speed or Decisiveness", 10),
+    ):
+        val, err = _validate_scale(cleaned[key], label, 0, hi)
+        cleaned[key] = val
+        if err:
+            errors[key] = err
+
+    if not cleaned["notes"]:
+        errors["notes"] = "Enter reflection notes (at least a few words about today)."
+
+    return cleaned, errors
+
+
+@app.post("/submit", response_class=HTMLResponse)
+async def submit(
+    request: Request,
+    csrf_token: str = Form(""),
+    date: str = Form(""),
+    bedtime: str = Form(""),
+    wake_time: str = Form(""),
+    hours_slept: str = Form(""),
+    hrv_ms: str = Form(""),
+    anxiety: str = Form(""),
+    sensitivity: str = Form(""),
+    outlook: str = Form(""),
+    mental_speed: str = Form(""),
+    symptoms: List[str] = Form(default=[]),
+    symptoms_other: str = Form(""),
+    medication_change: str = Form(""),
+    notes: str = Form(""),
+    session: dict[str, Any] = Depends(auth.get_valid_session),
+) -> HTMLResponse:
+    if not auth.verify_csrf_token(session["email"], csrf_token):
+        return HTMLResponse(
+            content="<h1>403 Forbidden</h1><p>Invalid CSRF token. Please reload the form and try again.</p>",
+            status_code=403,
+        )
+
+    cleaned, errors = _validate_submission(
+        date_val=date,
+        bedtime=bedtime,
+        wake_time=wake_time,
+        hours_slept=hours_slept,
+        hrv_ms=hrv_ms,
+        anxiety=anxiety,
+        sensitivity=sensitivity,
+        outlook=outlook,
+        mental_speed=mental_speed,
+        symptoms=symptoms,
+        symptoms_other=symptoms_other,
+        medication_change=medication_change,
+        notes=notes,
+    )
+
+    if errors:
+        return templates.TemplateResponse(
+            request=request,
+            name="index.html",
+            context={
+                "date_str": cleaned["date"] or health.get_local_date()[0].isoformat(),
+                "email": session["email"],
+                "csrf_token": auth.generate_csrf_token(session["email"]),
+                "already_logged": False,
+                "warnings": [],
+                "errors": errors,
+                "sleep_autofilled": False,
+                "hrv_autofilled": False,
+                "symptom_options": SYMPTOM_OPTIONS,
+                "form_values": cleaned,
+            },
+            status_code=422,
+        )
+
+    doctor_result = await forms.submit_doctor_form(cleaned)
+
+    symptom_parts = list(cleaned["symptoms"])
+    if cleaned["symptoms_other"]:
+        symptom_parts.append(f"Other: {cleaned['symptoms_other']}")
+    symptoms_display = ", ".join(symptom_parts)
+
+    _today, tz = health.get_local_date()
+    submitted_at = datetime.now(tz).isoformat(timespec="seconds")
+    row_values = [
+        cleaned["date"],
+        cleaned["bedtime"],
+        cleaned["wake_time"],
+        cleaned["hours_slept"],
+        cleaned["hrv_ms"],
+        cleaned["anxiety"],
+        cleaned["sensitivity"],
+        cleaned["outlook"],
+        cleaned["mental_speed"],
+        symptoms_display,
+        cleaned["medication_change"],
+        cleaned["notes"],
+        "Yes" if doctor_result.submitted else "No",
+        submitted_at,
+    ]
+    sheets_saved, sheets_error = await sheets.append_reflection(
+        session["access_token"],
+        row_values,
+    )
+
+    return templates.TemplateResponse(
+        request=request,
+        name="success.html",
+        context={
+            "submission": cleaned,
+            "symptoms_display": symptoms_display,
+            "sheets_saved": sheets_saved,
+            "sheets_error": sheets_error,
+            "doctor_result": doctor_result,
+        },
+    )

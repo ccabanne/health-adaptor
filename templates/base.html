@@ -1,0 +1,455 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Daily Reflection{% endblock %}</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f6f7f9;
+      --surface: #ffffff;
+      --text: #161a1f;
+      --muted: #525d6b;
+      --border: #707a87;
+      --border-subtle: #d7dce2;
+      --primary: #1a56db;
+      --primary-hover: #1444b0;
+      --primary-text: #ffffff;
+      --success-bg: #e7f6ec;
+      --success-border: #1e7e3e;
+      --success-text: #124d26;
+      --warn-bg: #fff6e0;
+      --warn-border: #b36b00;
+      --warn-text: #663d00;
+      --error-bg: #fdecec;
+      --error-border: #c5221f;
+      --error-text: #8c1816;
+      --focus-ring: #0b57d0;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f1216;
+        --surface: #181d24;
+        --text: #edf1f5;
+        --muted: #a4b0be;
+        --border: #7a8696;
+        --border-subtle: #2c3542;
+        --primary: #4c8dff;
+        --primary-hover: #6fa3ff;
+        --primary-text: #0b1220;
+        --success-bg: #112a1c;
+        --success-border: #3fb96d;
+        --success-text: #b7f0ca;
+        --warn-bg: #2e2208;
+        --warn-border: #e5a000;
+        --warn-text: #ffe099;
+        --error-bg: #321515;
+        --error-border: #f28b82;
+        --error-text: #f9c2bc;
+        --focus-ring: #7fb2ff;
+      }
+    }
+
+    *,
+    *::before,
+    *::after {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      background-color: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 1rem;
+      line-height: 1.5;
+    }
+
+    .container {
+      max-width: 32rem;
+      margin: 0 auto;
+      padding: 1rem 1rem 2.5rem;
+    }
+
+    .top-bar {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 0.75rem;
+      margin-block-end: 1.25rem;
+    }
+
+    .top-bar h1 {
+      margin: 0;
+      font-size: 1.5rem;
+      line-height: 1.2;
+    }
+
+    .subtitle {
+      margin: 0.25rem 0 0;
+      color: var(--muted);
+      font-size: 0.9rem;
+      word-break: break-word;
+    }
+
+    .card {
+      background-color: var(--surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 0.75rem;
+      padding: 1.125rem;
+      margin-block-end: 1rem;
+    }
+
+    .banner {
+      border-radius: 0.625rem;
+      border: 1px solid var(--border-subtle);
+      padding: 0.75rem 0.875rem;
+      margin-block-end: 0.875rem;
+      font-size: 0.95rem;
+    }
+
+    .banner-success {
+      background-color: var(--success-bg);
+      border-color: var(--success-border);
+      color: var(--success-text);
+    }
+
+    .banner-warn {
+      background-color: var(--warn-bg);
+      border-color: var(--warn-border);
+      color: var(--warn-text);
+    }
+
+    .banner-error {
+      background-color: var(--error-bg);
+      border-color: var(--error-border);
+      color: var(--error-text);
+    }
+
+    .banner p,
+    .banner ul {
+      margin: 0;
+    }
+
+    .banner ul {
+      padding-inline-start: 1.25rem;
+    }
+
+    .status-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+    }
+
+    .badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.25rem;
+      padding: 0.25rem 0.625rem;
+      border-radius: 999px;
+      font-size: 0.85rem;
+      font-weight: 600;
+      border: 1px solid var(--border-subtle);
+    }
+
+    .badge-auto {
+      background-color: var(--success-bg);
+      border-color: var(--success-border);
+      color: var(--success-text);
+    }
+
+    .badge-manual {
+      background-color: var(--warn-bg);
+      border-color: var(--warn-border);
+      color: var(--warn-text);
+    }
+
+    fieldset {
+      border: 0;
+      padding: 0;
+      margin: 0;
+    }
+
+    legend {
+      font-size: 1.05rem;
+      font-weight: 700;
+      margin-block-end: 0.875rem;
+      padding: 0;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 0.25rem;
+      margin-block-end: 1.125rem;
+    }
+
+    .field:last-child {
+      margin-block-end: 0;
+    }
+
+    label {
+      font-weight: 600;
+      display: inline-block;
+      padding: 0.25rem 0;
+      margin: -0.25rem 0;
+    }
+
+    .hint {
+      display: block;
+      color: var(--muted);
+      font-size: 0.85rem;
+    }
+
+    input[type="text"],
+    input[type="time"],
+    input[type="number"],
+    input[type="date"],
+    textarea {
+      width: 100%;
+      font: inherit;
+      font-size: max(1rem, 1em);
+      color: var(--text);
+      background-color: var(--surface);
+      border: 1.5px solid var(--border);
+      border-radius: 0.5rem;
+      padding: 0.65rem 0.75rem;
+      min-height: 48px;
+    }
+
+    textarea {
+      min-height: 7.5rem;
+      resize: vertical;
+    }
+
+    @media (pointer: coarse) {
+      input[type="text"],
+      input[type="time"],
+      input[type="number"],
+      input[type="date"] {
+        min-height: 52px;
+      }
+    }
+
+    :is(input, textarea, button, a):focus-visible {
+      outline: 3px solid var(--focus-ring);
+      outline-offset: 2px;
+    }
+
+    .error-msg {
+      display: none;
+      color: var(--error-text);
+      font-size: 0.875rem;
+      margin-block-start: 0.125rem;
+    }
+
+    :is(input, textarea):is(:user-invalid, .user-invalid-fallback) {
+      border-color: var(--error-border);
+      background-color: var(--error-bg);
+    }
+
+    :is(input, textarea):is(:user-invalid, .user-invalid-fallback) + .error-msg {
+      display: block;
+    }
+
+    .error-msg.server-error {
+      display: block;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.375rem;
+      min-height: 48px;
+      padding: 0.625rem 1rem;
+      border-radius: 0.625rem;
+      font: inherit;
+      font-size: 1rem;
+      font-weight: 600;
+      text-decoration: none;
+      cursor: pointer;
+      border: 1.5px solid transparent;
+    }
+
+    .btn-primary {
+      width: 100%;
+      background-color: var(--primary);
+      color: var(--primary-text);
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background-color: var(--primary-hover);
+    }
+
+    .btn-primary:disabled {
+      opacity: 0.7;
+      cursor: wait;
+    }
+
+    .btn-secondary {
+      background-color: var(--surface);
+      color: var(--text);
+      border-color: var(--border);
+      font-size: 0.9rem;
+      min-height: 44px;
+      padding: 0.5rem 0.875rem;
+    }
+
+    .btn-secondary:hover {
+      background-color: var(--bg);
+    }
+
+    .btn-ghost {
+      background-color: transparent;
+      color: var(--muted);
+      border-color: var(--border-subtle);
+      font-size: 0.875rem;
+      min-height: 44px;
+      padding: 0.375rem 0.75rem;
+      white-space: nowrap;
+    }
+
+    .summary-list {
+      margin: 0;
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 0.5rem 1rem;
+    }
+
+    .summary-list dt {
+      color: var(--muted);
+      font-weight: 600;
+    }
+
+    .summary-list dd {
+      margin: 0;
+      word-break: break-word;
+      white-space: pre-wrap;
+    }
+
+    .scale-fieldset {
+      margin-block-end: 1.25rem;
+    }
+
+    .scale-fieldset:last-child {
+      margin-block-end: 0;
+    }
+
+    .scale-fieldset legend {
+      font-size: 1rem;
+      font-weight: 600;
+      margin-block-end: 0.5rem;
+    }
+
+    .scale-grid {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 0.375rem;
+    }
+
+    .scale-option {
+      position: relative;
+    }
+
+    .scale-option input[type="radio"] {
+      position: absolute;
+      opacity: 0;
+      width: 1px;
+      height: 1px;
+      margin: 0;
+    }
+
+    .scale-option label {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 44px;
+      padding: 0.375rem 0.25rem;
+      margin: 0;
+      border: 1.5px solid var(--border);
+      border-radius: 0.5rem;
+      background-color: var(--surface);
+      color: var(--text);
+      font-weight: 600;
+      font-size: 0.95rem;
+      cursor: pointer;
+      text-align: center;
+      user-select: none;
+    }
+
+    .scale-option input[type="radio"]:checked + label {
+      background-color: var(--primary);
+      border-color: var(--primary);
+      color: var(--primary-text);
+    }
+
+    .scale-option input[type="radio"]:focus-visible + label {
+      outline: 3px solid var(--focus-ring);
+      outline-offset: 2px;
+    }
+
+    .checkbox-list {
+      display: flex;
+      flex-direction: column;
+      gap: 0.375rem;
+      margin-block-end: 1rem;
+    }
+
+    .checkbox-item {
+      display: flex;
+      align-items: center;
+      gap: 0.625rem;
+      min-height: 44px;
+      padding: 0.25rem 0.5rem;
+      border-radius: 0.5rem;
+      border: 1px solid var(--border-subtle);
+      background-color: var(--surface);
+    }
+
+    .checkbox-item input[type="checkbox"] {
+      width: 1.25rem;
+      height: 1.25rem;
+      margin: 0;
+      flex-shrink: 0;
+      accent-color: var(--primary);
+    }
+
+    .checkbox-item label {
+      flex: 1;
+      font-weight: 500;
+      margin: 0;
+      padding: 0.5rem 0;
+      cursor: pointer;
+    }
+
+    .visually-hidden:where(:not(:focus-within, :active)) {
+      position: absolute !important;
+      clip-path: inset(50%) !important;
+      overflow: hidden !important;
+      width: 1px !important;
+      height: 1px !important;
+      margin: -1px !important;
+      padding: 0 !important;
+      border: 0 !important;
+      white-space: nowrap !important;
+    }
+  </style>
+</head>
+<body>
+  <main class="container">
+    {% block content %}{% endblock %}
+  </main>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

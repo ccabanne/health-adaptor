@@ -1,0 +1,94 @@
+{% extends "base.html" %}
+{% block title %}Reflection Submitted — {{ submission.date }}{% endblock %}
+
+{% block content %}
+<header class="top-bar">
+  <div>
+    <h1>Reflection Saved</h1>
+    <p class="subtitle">{{ submission.date }}</p>
+  </div>
+</header>
+
+{% if sheets_saved %}
+<div class="banner banner-success" role="status">
+  <p><span aria-hidden="true">✓</span> <strong>Saved to Google Sheets:</strong> Yes</p>
+</div>
+{% else %}
+<div class="banner banner-error" role="alert">
+  <p><span aria-hidden="true">✕</span> <strong>Saved to Google Sheets:</strong> No</p>
+  {% if sheets_error %}
+  <p>{{ sheets_error }}</p>
+  {% endif %}
+</div>
+{% endif %}
+
+{% if doctor_result.submitted %}
+<div class="banner banner-success" role="status">
+  <p><span aria-hidden="true">✓</span> <strong>Submitted to Doctor's Form:</strong> Yes</p>
+</div>
+{% else %}
+<div class="banner banner-warn" role="status">
+  {% if doctor_result.mode == "prefill_link" %}
+  <p><span aria-hidden="true">↗</span> <strong>Submitted to Doctor's Form:</strong> Ready to open (pre-fill link mode)</p>
+  {% else %}
+  <p><span aria-hidden="true">⚠</span> <strong>Submitted to Doctor's Form:</strong> No</p>
+  {% if doctor_result.error %}
+  <p>{{ doctor_result.error }}</p>
+  {% endif %}
+  {% endif %}
+
+  {% if doctor_result.prefill_url %}
+  <p style="margin-block-start: 0.75rem;">
+    <a
+      href="{{ doctor_result.prefill_url }}"
+      target="_blank"
+      rel="noopener noreferrer"
+      class="btn btn-primary"
+    >Open Pre-filled Doctor Form</a>
+  </p>
+  {% endif %}
+</div>
+{% endif %}
+
+<section class="card" aria-label="Submitted values">
+  <dl class="summary-list">
+    <dt>Date</dt>
+    <dd>{{ submission.date }}</dd>
+
+    <dt>Bedtime</dt>
+    <dd>{{ submission.bedtime }}</dd>
+
+    <dt>Wake Time</dt>
+    <dd>{{ submission.wake_time }}</dd>
+
+    <dt>Hours Slept</dt>
+    <dd>{{ submission.hours_slept }}</dd>
+
+    <dt>HRV (ms)</dt>
+    <dd>{{ submission.hrv_ms if submission.hrv_ms else "—" }}</dd>
+
+    <dt>Anxiety (0–5)</dt>
+    <dd>{{ submission.anxiety }}</dd>
+
+    <dt>Sensitivity (0–5)</dt>
+    <dd>{{ submission.sensitivity }}</dd>
+
+    <dt>Outlook (0–10)</dt>
+    <dd>{{ submission.outlook }}</dd>
+
+    <dt>Mental Speed (0–10)</dt>
+    <dd>{{ submission.mental_speed }}</dd>
+
+    <dt>Symptoms</dt>
+    <dd>{{ symptoms_display if symptoms_display else "—" }}</dd>
+
+    <dt>Medication Change</dt>
+    <dd>{{ submission.medication_change if submission.medication_change else "—" }}</dd>
+
+    <dt>Notes</dt>
+    <dd>{{ submission.notes if submission.notes else "—" }}</dd>
+  </dl>
+</section>
+
+<a href="/" class="btn btn-secondary" style="width: 100%;">Back to Daily Reflection</a>
+{% endblock %}

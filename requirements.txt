@@ -1,0 +1,6 @@
+fastapi
+httpx
+jinja2
+cryptography
+python-multipart
+python-dotenv

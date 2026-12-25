@@ -1,0 +1,271 @@
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import urlencode
+
+import httpx
+
+logger = logging.getLogger(__name__)
+
+GOOGLE_FORMS_BASE = "https://docs.google.com/forms/d/e"
+HTTP_TIMEOUT_SECONDS = 15.0
+
+_TIME_SUFFIX_RE = re.compile(r"^(entry\.\d+)_(hour|minute)$")
+_DATE_SUFFIX_RE = re.compile(r"^(entry\.\d+)_(year|month|day)$")
+
+
+@dataclass
+class DoctorFormResult:
+    mode: str
+    submitted: bool
+    prefill_url: str | None
+    status_code: int | None = None
+    error: str | None = None
+
+
+def parse_field_map(raw_json: str | None = None) -> dict[str, str]:
+    raw = raw_json if raw_json is not None else os.getenv("DOCTOR_FORM_FIELD_MAP", "")
+    if not raw or not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        logger.warning("Invalid DOCTOR_FORM_FIELD_MAP JSON: %s", exc)
+        return {}
+    if not isinstance(parsed, dict):
+        logger.warning("DOCTOR_FORM_FIELD_MAP must be a JSON object")
+        return {}
+    return {str(k): str(v) for k, v in parsed.items() if k and v}
+
+
+def _split_time(value: Any) -> tuple[str | None, str | None]:
+    if not value:
+        return None, None
+    text = str(value).strip()
+    parts = text.split(":")
+    if len(parts) < 2:
+        return None, None
+    hour, minute = parts[0].strip(), parts[1].strip()
+    if not (hour.isdigit() and minute.isdigit()):
+        return None, None
+    return hour.zfill(2), minute.zfill(2)
+
+
+def _split_date(value: Any) -> tuple[str | None, str | None, str | None]:
+    if not value:
+        return None, None, None
+    text = str(value).strip()
+    parts = text.split("-")
+    if len(parts) != 3:
+        return None, None, None
+    year, month, day = (p.strip() for p in parts)
+    if not (year.isdigit() and month.isdigit() and day.isdigit()):
+        return None, None, None
+    return year, month.zfill(2), day.zfill(2)
+
+
+def build_form_items(
+    submission: dict[str, Any],
+    field_map: dict[str, str],
+) -> list[tuple[str, str]]:
+    bedtime_hour, bedtime_minute = _split_time(submission.get("bedtime"))
+    wake_hour, wake_minute = _split_time(submission.get("wake_time"))
+    date_year, date_month, date_day = _split_date(submission.get("date"))
+
+    expanded: dict[str, Any] = {
+        **submission,
+        "bedtime_hour": bedtime_hour,
+        "bedtime_minute": bedtime_minute,
+        "wake_hour": wake_hour,
+        "wake_minute": wake_minute,
+        "date_year": date_year,
+        "date_month": date_month,
+        "date_day": date_day,
+    }
+
+    items: list[tuple[str, str]] = []
+    for internal_key, entry_key in field_map.items():
+        value = expanded.get(internal_key)
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                if item is None:
+                    continue
+                text = str(item)
+                if text != "":
+                    items.append((entry_key, text))
+        elif value is not None:
+            text = str(value)
+            if text != "":
+                items.append((entry_key, text))
+
+        if internal_key == "symptoms":
+            other = submission.get("symptoms_other")
+            if other is not None and str(other).strip() != "":
+                items.append((entry_key, "__other_option__"))
+                items.append((f"{entry_key}.other_option_response", str(other).strip()))
+
+    return items
+
+
+def build_form_payload(
+    submission: dict[str, Any],
+    field_map: dict[str, str],
+) -> dict[str, str]:
+    payload: dict[str, str] = {}
+    for key, value in build_form_items(submission, field_map):
+        payload[key] = value
+    return payload
+
+
+def build_prefill_url(
+    form_id: str,
+    payload: dict[str, str] | list[tuple[str, str]],
+) -> str:
+    base_url = f"{GOOGLE_FORMS_BASE}/{form_id}/viewform?usp=pp_url"
+    if not payload:
+        return base_url
+
+    raw_items: list[tuple[str, str]] = (
+        list(payload.items()) if isinstance(payload, dict) else list(payload)
+    )
+
+    params: list[tuple[str, str]] = []
+    time_parts: dict[str, dict[str, str]] = {}
+    date_parts: dict[str, dict[str, str]] = {}
+
+    for key, value in raw_items:
+        time_match = _TIME_SUFFIX_RE.match(key)
+        if time_match:
+            base_entry, part = time_match.groups()
+            time_parts.setdefault(base_entry, {})[part] = value
+            continue
+        date_match = _DATE_SUFFIX_RE.match(key)
+        if date_match:
+            base_entry, part = date_match.groups()
+            date_parts.setdefault(base_entry, {})[part] = value
+            continue
+        params.append((key, value))
+
+    for base_entry, parts in time_parts.items():
+        if "hour" in parts and "minute" in parts:
+            params.append((base_entry, f"{parts['hour'].zfill(2)}:{parts['minute'].zfill(2)}"))
+        else:
+            for part, val in parts.items():
+                params.append((f"{base_entry}_{part}", val))
+
+    for base_entry, parts in date_parts.items():
+        if "year" in parts and "month" in parts and "day" in parts:
+            params.append(
+                (
+                    base_entry,
+                    f"{parts['year']}-{parts['month'].zfill(2)}-{parts['day'].zfill(2)}",
+                )
+            )
+        else:
+            for part, val in parts.items():
+                params.append((f"{base_entry}_{part}", val))
+
+    if not params:
+        return base_url
+    return f"{base_url}&{urlencode(params)}"
+
+
+async def submit_doctor_form(
+    submission: dict[str, Any],
+    form_id: str | None = None,
+    mode: str | None = None,
+    field_map: dict[str, str] | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> DoctorFormResult:
+    fid = (form_id if form_id is not None else os.getenv("DOCTOR_FORM_ID", "")).strip()
+    submit_mode = (
+        mode if mode is not None else os.getenv("DOCTOR_FORM_SUBMIT_MODE", "direct_post")
+    ).strip().lower()
+    if submit_mode not in {"direct_post", "prefill_link"}:
+        submit_mode = "direct_post"
+
+    if not fid:
+        return DoctorFormResult(
+            mode=submit_mode,
+            submitted=False,
+            prefill_url=None,
+            error="DOCTOR_FORM_ID is not configured.",
+        )
+
+    mapping = field_map if field_map is not None else parse_field_map()
+    items = build_form_items(submission, mapping)
+    prefill_url = build_prefill_url(fid, items)
+
+    if submit_mode == "prefill_link":
+        return DoctorFormResult(
+            mode="prefill_link",
+            submitted=False,
+            prefill_url=prefill_url,
+        )
+
+    response_url = f"{GOOGLE_FORMS_BASE}/{fid}/formResponse"
+    encoded_body = urlencode(items).encode("utf-8")
+    headers = {"Content-Type": "application/x-www-form-urlencoded"}
+    try:
+        if client is not None:
+            resp = await client.post(
+                response_url,
+                content=encoded_body,
+                headers=headers,
+                follow_redirects=False,
+            )
+        else:
+            async with httpx.AsyncClient(
+                timeout=HTTP_TIMEOUT_SECONDS,
+                follow_redirects=False,
+            ) as owned_client:
+                resp = await owned_client.post(
+                    response_url,
+                    content=encoded_body,
+                    headers=headers,
+                )
+    except httpx.HTTPError as exc:
+        logger.warning("Doctor form POST failed: %s", exc)
+        return DoctorFormResult(
+            mode="direct_post",
+            submitted=False,
+            prefill_url=prefill_url,
+            error=f"Network error submitting to doctor's form: {exc}",
+        )
+
+    if resp.status_code == 200:
+        return DoctorFormResult(
+            mode="direct_post",
+            submitted=True,
+            prefill_url=None,
+            status_code=200,
+        )
+
+    if resp.status_code in {301, 302, 303, 307, 308}:
+        location = resp.headers.get("location", "")
+        logger.warning(
+            "Doctor form POST redirected (HTTP %s -> %s); likely requires Google sign-in",
+            resp.status_code,
+            location,
+        )
+        return DoctorFormResult(
+            mode="direct_post",
+            submitted=False,
+            prefill_url=prefill_url,
+            status_code=resp.status_code,
+            error="The doctor's form redirected (likely requires Google sign-in). Use the pre-filled link below.",
+        )
+
+    logger.warning("Doctor form POST returned HTTP %s", resp.status_code)
+    return DoctorFormResult(
+        mode="direct_post",
+        submitted=False,
+        prefill_url=prefill_url,
+        status_code=resp.status_code,
+        error=f"Doctor's form returned HTTP {resp.status_code}. Use the pre-filled link below.",
+    )
