@@ -99,7 +99,7 @@ def test_append_reflection_success():
     assert err is None
     req = captured[0]
     assert req.method == "POST"
-    assert "%27Reflections%27!A%3AN:append" in req.url.raw_path.decode("utf-8")
+    assert "%27Reflections%27!A%3AW:append" in req.url.raw_path.decode("utf-8")
     assert req.url.params["valueInputOption"] == "USER_ENTERED"
     assert json.loads(req.content) == {"values": [row]}
 
@@ -224,7 +224,7 @@ def test_ensure_headers_inserts_row_above_existing_data():
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append((request.method, request.url.raw_path.decode("utf-8")))
-        if request.method == "GET" and "A1%3AN1" in request.url.raw_path.decode("utf-8"):
+        if request.method == "GET" and "A1%3AW1" in request.url.raw_path.decode("utf-8"):
             return httpx.Response(200, json={"values": [["2026-12-24", "23:00", "07:00"]]})
         if request.method == "GET":
             return httpx.Response(

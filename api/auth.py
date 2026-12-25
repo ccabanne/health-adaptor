@@ -27,6 +27,7 @@ HEALTH_OAUTH_SCOPES = [
     "email",
     "https://www.googleapis.com/auth/googlehealth.sleep.readonly",
     "https://www.googleapis.com/auth/googlehealth.health_metrics_and_measurements.readonly",
+    "https://www.googleapis.com/auth/googlehealth.activity_and_fitness.readonly",
 ]
 
 SHEETS_OAUTH_SCOPES = [
@@ -146,11 +147,14 @@ def compute_bridge_signature(
     hours_slept: str,
     hrv_ms: str,
     secret: str | None = None,
+    extra: str = "",
 ) -> str:
     key = secret if secret is not None else os.getenv("BRIDGE_API_KEY", "")
     if not key:
         raise ValueError("BRIDGE_API_KEY environment variable is not set")
     canonical = f"{ts}|{date_str}|{bedtime}|{wake_time}|{hours_slept}|{hrv_ms}"
+    if extra:
+        canonical = f"{canonical}|{extra}"
     return hmac.new(key.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
@@ -164,6 +168,7 @@ def verify_bridge_signature(
     sig: str,
     max_age_seconds: int = 300,
     secret: str | None = None,
+    extra: str = "",
 ) -> bool:
     key = secret if secret is not None else os.getenv("BRIDGE_API_KEY", "")
     if not key or not ts or not sig:
@@ -182,6 +187,7 @@ def verify_bridge_signature(
         hours_slept=hours_slept,
         hrv_ms=hrv_ms,
         secret=key,
+        extra=extra,
     )
     return hmac.compare_digest(expected, sig.strip().lower())
 

@@ -20,12 +20,20 @@ import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.PermissionController
 import androidx.health.connect.client.permission.HealthPermission
 import androidx.health.connect.client.records.HeartRateVariabilityRmssdRecord
+import androidx.health.connect.client.records.OxygenSaturationRecord
+import androidx.health.connect.client.records.RespiratoryRateRecord
+import androidx.health.connect.client.records.RestingHeartRateRecord
+import androidx.health.connect.client.records.SkinTemperatureRecord
 import androidx.health.connect.client.records.SleepSessionRecord
+import androidx.health.connect.client.records.StepsRecord
+import androidx.health.connect.client.request.AggregateRequest
 import androidx.health.connect.client.request.ReadRecordsRequest
 import androidx.health.connect.client.time.TimeRangeFilter
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 import java.time.Duration
+import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -39,9 +47,17 @@ class MainActivity : ComponentActivity() {
         getSharedPreferences("daily_reflection_bridge", Context.MODE_PRIVATE)
     }
 
-    private val permissions = setOf(
+    private val corePermissions = setOf(
         HealthPermission.getReadPermission(SleepSessionRecord::class),
         HealthPermission.getReadPermission(HeartRateVariabilityRmssdRecord::class),
+    )
+
+    private val permissions = corePermissions + setOf(
+        HealthPermission.getReadPermission(RestingHeartRateRecord::class),
+        HealthPermission.getReadPermission(SkinTemperatureRecord::class),
+        HealthPermission.getReadPermission(RespiratoryRateRecord::class),
+        HealthPermission.getReadPermission(OxygenSaturationRecord::class),
+        HealthPermission.getReadPermission(StepsRecord::class),
     )
 
     private val awakeStages = setOf(
@@ -58,13 +74,13 @@ class MainActivity : ComponentActivity() {
     private val requestPermissions = registerForActivityResult(
         PermissionController.createRequestPermissionResultContract()
     ) { granted ->
-        if (granted.containsAll(permissions)) {
-            statusText.text = "Health Connect access granted. Ready to open Daily Reflection."
+        if (granted.isNotEmpty()) {
+            statusText.text = "Health Connect access granted (${granted.size}/${permissions.size}). Opening Daily Reflection."
             if (getBridgeSecret().isNotBlank()) {
                 readAndOpenReflection()
             }
         } else {
-            statusText.text = "Health Connect permissions were not fully granted."
+            statusText.text = "Health Connect permissions were not granted."
         }
     }
 
@@ -77,7 +93,7 @@ class MainActivity : ComponentActivity() {
             lifecycleScope.launch {
                 val client = getHealthConnectClient() ?: return@launch
                 val granted = client.permissionController.getGrantedPermissions()
-                if (granted.containsAll(permissions)) {
+                if (granted.containsAll(corePermissions)) {
                     readAndOpenReflection()
                 } else {
                     statusText.text = "Tap 'Grant Health Connect Access' once to finish setup."
@@ -221,7 +237,7 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             val client = getHealthConnectClient() ?: return@launch
             val granted = client.permissionController.getGrantedPermissions()
-            if (!granted.containsAll(permissions)) {
+            if (granted.none { it in permissions }) {
                 requestPermissions.launch(permissions)
                 return@launch
             }
@@ -260,6 +276,7 @@ class MainActivity : ComponentActivity() {
             var hrvMs = ""
             var hrvStart = today.minusDays(1).atTime(18, 0).atZone(zone).toInstant()
             var hrvEnd = queryEnd
+            val extraObj = JSONObject()
 
             try {
                 val sleepResponse = client.readRecords(
@@ -277,14 +294,33 @@ class MainActivity : ComponentActivity() {
                 if (mainSleep != null) {
                     bedtime = mainSleep.startTime.atZone(zone).format(hhmmFormatter)
                     wakeTime = mainSleep.endTime.atZone(zone).format(hhmmFormatter)
-                    val asleepMinutes = if (mainSleep.stages.isNotEmpty()) {
+                    val totalSeconds = Duration.between(mainSleep.startTime, mainSleep.endTime).seconds
+                    val asleepSeconds = if (mainSleep.stages.isNotEmpty()) {
                         mainSleep.stages
                             .filter { it.stage !in awakeStages }
-                            .sumOf { Duration.between(it.startTime, it.endTime).seconds } / 60.0
+                            .sumOf { Duration.between(it.startTime, it.endTime).seconds }
                     } else {
-                        Duration.between(mainSleep.startTime, mainSleep.endTime).seconds / 60.0
+                        totalSeconds
                     }
-                    hoursSlept = String.format(Locale.US, "%.2f", asleepMinutes / 60.0)
+                    hoursSlept = String.format(Locale.US, "%.2f", (asleepSeconds / 60.0) / 60.0)
+                    if (totalSeconds > 0) {
+                        val eff = (asleepSeconds.toDouble() / totalSeconds.toDouble()) * 100.0
+                        extraObj.put("sleep_efficiency_pct", String.format(Locale.US, "%.1f", eff))
+                    }
+                    if (mainSleep.stages.isNotEmpty()) {
+                        val deepSec = mainSleep.stages
+                            .filter { it.stage == SleepSessionRecord.STAGE_TYPE_DEEP }
+                            .sumOf { Duration.between(it.startTime, it.endTime).seconds }
+                        val remSec = mainSleep.stages
+                            .filter { it.stage == SleepSessionRecord.STAGE_TYPE_REM }
+                            .sumOf { Duration.between(it.startTime, it.endTime).seconds }
+                        val awakeSec = mainSleep.stages
+                            .filter { it.stage in awakeStages }
+                            .sumOf { Duration.between(it.startTime, it.endTime).seconds }
+                        if (deepSec > 0) extraObj.put("sleep_deep_min", Math.round(deepSec / 60.0).toString())
+                        if (remSec > 0) extraObj.put("sleep_rem_min", Math.round(remSec / 60.0).toString())
+                        if (awakeSec > 0) extraObj.put("sleep_awake_min", Math.round(awakeSec / 60.0).toString())
+                    }
                     hrvStart = mainSleep.startTime
                     hrvEnd = mainSleep.endTime
                 }
@@ -316,20 +352,101 @@ class MainActivity : ComponentActivity() {
                 statusText.text = "Could not read HRV: ${exc.message}"
             }
 
+            val dayStart = today.atStartOfDay(zone).toInstant()
+            val nowInstant = Instant.now()
+
+            try {
+                val rhrResponse = client.readRecords(
+                    ReadRecordsRequest(
+                        recordType = RestingHeartRateRecord::class,
+                        timeRangeFilter = TimeRangeFilter.between(dayStart, nowInstant),
+                    )
+                )
+                val latestRhr = rhrResponse.records.maxByOrNull { it.time }
+                if (latestRhr != null) {
+                    extraObj.put("resting_hr_bpm", latestRhr.beatsPerMinute.toString())
+                }
+            } catch (_: Exception) {
+            }
+
+            try {
+                val tempResponse = client.readRecords(
+                    ReadRecordsRequest(
+                        recordType = SkinTemperatureRecord::class,
+                        timeRangeFilter = TimeRangeFilter.between(hrvStart, hrvEnd),
+                    )
+                )
+                val deltas = tempResponse.records.flatMap { it.deltas }.map { it.delta.inCelsius }
+                if (deltas.isNotEmpty()) {
+                    val meanDelta = deltas.average()
+                    extraObj.put("skin_temp_delta_c", String.format(Locale.US, "%.2f", meanDelta))
+                }
+            } catch (_: Exception) {
+            }
+
+            try {
+                val respResponse = client.readRecords(
+                    ReadRecordsRequest(
+                        recordType = RespiratoryRateRecord::class,
+                        timeRangeFilter = TimeRangeFilter.between(hrvStart, hrvEnd),
+                    )
+                )
+                val rates = respResponse.records.map { it.rate }.filter { it > 0.0 }
+                if (rates.isNotEmpty()) {
+                    extraObj.put("respiratory_rate", String.format(Locale.US, "%.1f", rates.average()))
+                }
+            } catch (_: Exception) {
+            }
+
+            try {
+                val spo2Response = client.readRecords(
+                    ReadRecordsRequest(
+                        recordType = OxygenSaturationRecord::class,
+                        timeRangeFilter = TimeRangeFilter.between(hrvStart, hrvEnd),
+                    )
+                )
+                val pcts = spo2Response.records.map { it.percentage.value }.filter { it > 0.0 }
+                if (pcts.isNotEmpty()) {
+                    extraObj.put("spo2_pct", String.format(Locale.US, "%.1f", pcts.average()))
+                }
+            } catch (_: Exception) {
+            }
+
+            try {
+                val agg = client.aggregate(
+                    AggregateRequest(
+                        metrics = setOf(StepsRecord.COUNT_TOTAL),
+                        timeRangeFilter = TimeRangeFilter.between(dayStart, nowInstant),
+                    )
+                )
+                val stepCount = agg[StepsRecord.COUNT_TOTAL]
+                if (stepCount != null && stepCount >= 0L) {
+                    extraObj.put("steps", stepCount.toString())
+                }
+            } catch (_: Exception) {
+            }
+
             val dateStr = today.toString()
             val ts = (System.currentTimeMillis() / 1000L).toString()
-            val canonical = "$ts|$dateStr|$bedtime|$wakeTime|$hoursSlept|$hrvMs"
+            val extraJson = if (extraObj.length() > 0) extraObj.toString() else ""
+            val canonical = if (extraJson.isNotEmpty()) {
+                "$ts|$dateStr|$bedtime|$wakeTime|$hoursSlept|$hrvMs|$extraJson"
+            } else {
+                "$ts|$dateStr|$bedtime|$wakeTime|$hoursSlept|$hrvMs"
+            }
             val sig = hmacSha256Hex(secret, canonical)
 
-            val uri = Uri.parse("${getBaseUrl()}/bridge").buildUpon()
+            val uriBuilder = Uri.parse("${getBaseUrl()}/bridge").buildUpon()
                 .appendQueryParameter("ts", ts)
                 .appendQueryParameter("date", dateStr)
                 .appendQueryParameter("bedtime", bedtime)
                 .appendQueryParameter("wake_time", wakeTime)
                 .appendQueryParameter("hours_slept", hoursSlept)
                 .appendQueryParameter("hrv_ms", hrvMs)
-                .appendQueryParameter("sig", sig)
-                .build()
+            if (extraJson.isNotEmpty()) {
+                uriBuilder.appendQueryParameter("extra", extraJson)
+            }
+            val uri = uriBuilder.appendQueryParameter("sig", sig).build()
 
             statusText.text = "Opening Daily Reflection..."
             val colorScheme = CustomTabColorSchemeParams.Builder()

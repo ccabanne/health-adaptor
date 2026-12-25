@@ -27,6 +27,15 @@ SHEET_HEADERS: list[str] = [
     "Notes",
     "Doctor Submitted",
     "Submitted At",
+    "Resting HR (bpm)",
+    "Sleep Deep (min)",
+    "Sleep REM (min)",
+    "Sleep Awake (min)",
+    "Sleep Efficiency (%)",
+    "Skin Temp Delta (°C)",
+    "Respiratory Rate",
+    "SpO2 (%)",
+    "Steps",
 ]
 
 
@@ -55,7 +64,7 @@ async def ensure_headers(
         "Authorization": f"Bearer {access_token}",
         "Content-Type": "application/json",
     }
-    range_ref = _format_range(name, "A1:N1")
+    range_ref = _format_range(name, "A1:W1")
     values_url = f"{SHEETS_API_BASE}/{sid}/values/{range_ref}"
 
     async def _put_headers(http_client: httpx.AsyncClient) -> tuple[bool, str | None]:
@@ -230,7 +239,7 @@ async def append_reflection(
     if not sid:
         return False, "Google Sheets SPREADSHEET_ID is not configured."
 
-    range_ref = _format_range(name, "A:N")
+    range_ref = _format_range(name, "A:W")
     url = f"{SHEETS_API_BASE}/{sid}/values/{range_ref}:append"
     headers = {
         "Authorization": f"Bearer {access_token}",

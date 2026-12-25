@@ -23,6 +23,15 @@ class BiometricsResult:
     wake_time: str | None = None
     hours_slept: float | None = None
     hrv_ms: float | None = None
+    resting_hr_bpm: int | None = None
+    sleep_deep_min: int | None = None
+    sleep_rem_min: int | None = None
+    sleep_awake_min: int | None = None
+    sleep_efficiency_pct: float | None = None
+    skin_temp_delta_c: float | None = None
+    respiratory_rate: float | None = None
+    spo2_pct: float | None = None
+    steps: int | None = None
     sleep_autofilled: bool = False
     hrv_autofilled: bool = False
     warnings: list[str] = field(default_factory=list)
@@ -134,6 +143,52 @@ async def fetch_sleep(
         except (TypeError, ValueError):
             hours_slept = None
 
+    sleep_efficiency_pct: float | None = None
+    minutes_in_period = summary.get("minutesInSleepPeriod")
+    if minutes_asleep is not None and minutes_in_period is not None:
+        try:
+            period_f = float(minutes_in_period)
+            if period_f > 0:
+                sleep_efficiency_pct = round(float(minutes_asleep) / period_f * 100.0, 1)
+        except (TypeError, ValueError):
+            sleep_efficiency_pct = None
+
+    deep_sec = 0.0
+    rem_sec = 0.0
+    awake_sec = 0.0
+    has_deep = False
+    has_rem = False
+    has_awake_stage = False
+    for stage in chosen.get("stages") or []:
+        if not isinstance(stage, dict):
+            continue
+        stage_type = str(stage.get("type", "")).upper()
+        st = _parse_iso_sort_key(stage.get("startTime", ""))
+        et = _parse_iso_sort_key(stage.get("endTime", ""))
+        if st == datetime.min or et == datetime.min or et <= st:
+            continue
+        dur = (et - st).total_seconds()
+        if stage_type == "DEEP":
+            deep_sec += dur
+            has_deep = True
+        elif stage_type == "REM":
+            rem_sec += dur
+            has_rem = True
+        elif stage_type == "AWAKE":
+            awake_sec += dur
+            has_awake_stage = True
+
+    sleep_deep_min: int | None = int(round(deep_sec / 60.0)) if has_deep else None
+    sleep_rem_min: int | None = int(round(rem_sec / 60.0)) if has_rem else None
+    sleep_awake_min: int | None = None
+    if summary.get("minutesAwake") is not None:
+        try:
+            sleep_awake_min = int(round(float(summary["minutesAwake"])))
+        except (TypeError, ValueError):
+            sleep_awake_min = None
+    elif has_awake_stage:
+        sleep_awake_min = int(round(awake_sec / 60.0))
+
     if bedtime is None and wake_time is None and hours_slept is None:
         return None, "Sleep record was incomplete. Please enter sleep values manually."
 
@@ -142,6 +197,10 @@ async def fetch_sleep(
             "bedtime": bedtime,
             "wake_time": wake_time,
             "hours_slept": hours_slept,
+            "sleep_deep_min": sleep_deep_min,
+            "sleep_rem_min": sleep_rem_min,
+            "sleep_awake_min": sleep_awake_min,
+            "sleep_efficiency_pct": sleep_efficiency_pct,
         },
         None,
     )
@@ -201,6 +260,184 @@ async def fetch_hrv(
     return None, "No HRV record found for today yet. You can enter it manually."
 
 
+async def _fetch_daily_metric(
+    access_token: str,
+    today: date,
+    client: httpx.AsyncClient,
+    data_type: str,
+    filter_prefix: str,
+) -> list[dict[str, Any]]:
+    tomorrow = today + timedelta(days=1)
+    url = f"{HEALTH_API_BASE}/users/me/dataTypes/{data_type}/dataPoints"
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "Accept": "application/json",
+    }
+    params = {
+        "filter": (
+            f'{filter_prefix}.date >= "{today.isoformat()}" '
+            f'AND {filter_prefix}.date < "{tomorrow.isoformat()}"'
+        )
+    }
+    try:
+        resp = await client.get(url, headers=headers, params=params)
+    except httpx.HTTPError as exc:
+        logger.warning("%s API request failed: %s", data_type, exc)
+        return []
+    if resp.status_code != 200:
+        logger.warning("%s API returned status %s: %s", data_type, resp.status_code, resp.text[:500])
+        return []
+    try:
+        return [dp for dp in (resp.json().get("dataPoints") or []) if isinstance(dp, dict)]
+    except ValueError:
+        return []
+
+
+async def fetch_resting_hr(
+    access_token: str,
+    today: date,
+    client: httpx.AsyncClient,
+) -> int | None:
+    points = await _fetch_daily_metric(
+        access_token, today, client, "daily-resting-heart-rate", "daily_resting_heart_rate"
+    )
+    for dp in points:
+        obj = (
+            dp.get("dailyRestingHeartRate")
+            if isinstance(dp.get("dailyRestingHeartRate"), dict)
+            else dp
+        )
+        raw = obj.get("beatsPerMinute")
+        if raw is not None:
+            try:
+                return int(round(float(raw)))
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+async def fetch_skin_temp(
+    access_token: str,
+    today: date,
+    client: httpx.AsyncClient,
+) -> float | None:
+    points = await _fetch_daily_metric(
+        access_token,
+        today,
+        client,
+        "daily-sleep-temperature-derivations",
+        "daily_sleep_temperature_derivations",
+    )
+    for dp in points:
+        obj = (
+            dp.get("dailySleepTemperatureDerivations")
+            if isinstance(dp.get("dailySleepTemperatureDerivations"), dict)
+            else dp
+        )
+        nightly = obj.get("nightlyTemperatureCelsius")
+        baseline = obj.get("baselineTemperatureCelsius")
+        if nightly is not None and baseline is not None:
+            try:
+                return round(float(nightly) - float(baseline), 2)
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+async def fetch_respiratory_rate(
+    access_token: str,
+    today: date,
+    client: httpx.AsyncClient,
+) -> float | None:
+    points = await _fetch_daily_metric(
+        access_token, today, client, "daily-respiratory-rate", "daily_respiratory_rate"
+    )
+    for dp in points:
+        obj = (
+            dp.get("dailyRespiratoryRate")
+            if isinstance(dp.get("dailyRespiratoryRate"), dict)
+            else dp
+        )
+        raw = obj.get("breathsPerMinute")
+        if raw is not None:
+            try:
+                return round(float(raw), 1)
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+async def fetch_spo2(
+    access_token: str,
+    today: date,
+    client: httpx.AsyncClient,
+) -> float | None:
+    points = await _fetch_daily_metric(
+        access_token, today, client, "daily-oxygen-saturation", "daily_oxygen_saturation"
+    )
+    for dp in points:
+        obj = (
+            dp.get("dailyOxygenSaturation")
+            if isinstance(dp.get("dailyOxygenSaturation"), dict)
+            else dp
+        )
+        raw = obj.get("averagePercentage")
+        if raw is not None:
+            try:
+                return round(float(raw), 1)
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+async def fetch_steps(
+    access_token: str,
+    today: date,
+    client: httpx.AsyncClient,
+) -> int | None:
+    tomorrow = today + timedelta(days=1)
+    url = f"{HEALTH_API_BASE}/users/me/dataTypes/steps/dataPoints:dailyRollUp"
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "Accept": "application/json",
+    }
+    body = {
+        "range": {
+            "start": {
+                "date": {"year": today.year, "month": today.month, "day": today.day},
+                "time": {"hours": 0, "minutes": 0, "seconds": 0, "nanos": 0},
+            },
+            "end": {
+                "date": {"year": tomorrow.year, "month": tomorrow.month, "day": tomorrow.day},
+                "time": {"hours": 0, "minutes": 0, "seconds": 0, "nanos": 0},
+            },
+        },
+        "windowSizeDays": 1,
+    }
+    try:
+        resp = await client.post(url, headers=headers, json=body)
+    except httpx.HTTPError as exc:
+        logger.warning("steps dailyRollUp request failed: %s", exc)
+        return None
+    if resp.status_code != 200:
+        logger.warning("steps dailyRollUp returned status %s: %s", resp.status_code, resp.text[:500])
+        return None
+    try:
+        points = resp.json().get("rollupDataPoints") or []
+    except ValueError:
+        return None
+    for dp in points:
+        if not isinstance(dp, dict):
+            continue
+        raw = (dp.get("steps") or {}).get("countSum")
+        if raw is not None:
+            try:
+                return int(raw)
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
 async def fetch_biometrics(
     access_token: str,
     tz_name: str | None = None,
@@ -211,14 +448,31 @@ async def fetch_biometrics(
     result = BiometricsResult(date_str=today.isoformat())
 
     async def _run(http_client: httpx.AsyncClient) -> None:
-        (sleep_data, sleep_warning), (hrv_val, hrv_warning) = await asyncio.gather(
+        (
+            (sleep_data, sleep_warning),
+            (hrv_val, hrv_warning),
+            rhr_val,
+            skin_temp_val,
+            resp_rate_val,
+            spo2_val,
+            steps_val,
+        ) = await asyncio.gather(
             fetch_sleep(access_token, today, tz, http_client),
             fetch_hrv(access_token, today, http_client),
+            fetch_resting_hr(access_token, today, http_client),
+            fetch_skin_temp(access_token, today, http_client),
+            fetch_respiratory_rate(access_token, today, http_client),
+            fetch_spo2(access_token, today, http_client),
+            fetch_steps(access_token, today, http_client),
         )
         if sleep_data:
             result.bedtime = sleep_data.get("bedtime")
             result.wake_time = sleep_data.get("wake_time")
             result.hours_slept = sleep_data.get("hours_slept")
+            result.sleep_deep_min = sleep_data.get("sleep_deep_min")
+            result.sleep_rem_min = sleep_data.get("sleep_rem_min")
+            result.sleep_awake_min = sleep_data.get("sleep_awake_min")
+            result.sleep_efficiency_pct = sleep_data.get("sleep_efficiency_pct")
             result.sleep_autofilled = True
         elif sleep_warning:
             result.warnings.append(sleep_warning)
@@ -228,6 +482,12 @@ async def fetch_biometrics(
             result.hrv_autofilled = True
         elif hrv_warning:
             result.warnings.append(hrv_warning)
+
+        result.resting_hr_bpm = rhr_val
+        result.skin_temp_delta_c = skin_temp_val
+        result.respiratory_rate = resp_rate_val
+        result.spo2_pct = spo2_val
+        result.steps = steps_val
 
     if client is not None:
         await _run(client)

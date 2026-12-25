@@ -120,13 +120,22 @@ def test_submit_happy_path_direct_post(monkeypatch):
             "symptoms_other": "Dry eyes",
             "medication_change": "None",
             "notes": "Steady day with good focus",
+            "resting_hr_bpm": "58",
+            "sleep_deep_min": "75",
+            "sleep_rem_min": "90",
+            "sleep_awake_min": "10",
+            "sleep_efficiency_pct": "97.8",
+            "skin_temp_delta_c": "0.25",
+            "respiratory_rate": "14.2",
+            "spo2_pct": "97.5",
+            "steps": "8432",
         },
     )
     assert resp.status_code == 200
     assert "Saved to Google Sheets:" in resp.text
     assert "Yes" in resp.text
     assert len(appended_rows) == 1
-    assert len(appended_rows[0]) == 14
+    assert len(appended_rows[0]) == 23
     assert appended_rows[0][:13] == [
         "2026-12-24",
         "23:15",
@@ -141,6 +150,17 @@ def test_submit_happy_path_direct_post(monkeypatch):
         "None",
         "Steady day with good focus",
         "Yes",
+    ]
+    assert appended_rows[0][14:] == [
+        "58",
+        "75",
+        "90",
+        "10",
+        "97.8",
+        "0.25",
+        "14.2",
+        "97.5",
+        "8432",
     ]
 
 

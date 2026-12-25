@@ -204,8 +204,34 @@ def test_bridge_submit_appends_via_webhook(monkeypatch):
     assert "Saved to Google Sheets:" in resp.text
     assert "Yes" in resp.text
     assert len(appended_rows) == 1
-    assert len(appended_rows[0]) == 14
+    assert len(appended_rows[0]) == 23
     assert appended_rows[0][12] == "Yes"
+
+
+def test_bridge_entry_with_extra_metrics_verifies_hmac(monkeypatch):
+    _setup_bridge_env(monkeypatch)
+    client = TestClient(index.app, follow_redirects=False)
+
+    ts = str(int(time.time()))
+    extra = json.dumps({"resting_hr_bpm": "57", "steps": "9120"}, separators=(",", ":"))
+    sig = auth.compute_bridge_signature(
+        ts=ts,
+        date_str="2026-12-24",
+        bedtime="23:10",
+        wake_time="06:55",
+        hours_slept="7.42",
+        hrv_ms="48.3",
+        extra=extra,
+    )
+    from urllib.parse import quote
+
+    resp = client.get(
+        f"/bridge?ts={ts}&date=2026-12-24&bedtime=23:10&wake_time=06:55&hours_slept=7.42&hrv_ms=48.3&extra={quote(extra)}&sig={sig}"
+    )
+    assert resp.status_code == 303
+    session = auth.decrypt_session(resp.cookies.get(auth.COOKIE_NAME))
+    assert session["bridge_biometrics"]["resting_hr_bpm"] == "57"
+    assert session["bridge_biometrics"]["steps"] == "9120"
 
 
 def test_sheets_webhook_follows_apps_script_302_redirect():

@@ -90,6 +90,22 @@
   </dl>
 </section>
 
+{% if extra_metrics_count %}
+<section class="card" aria-label="Additional metrics archived to Google Sheets">
+  <p class="q-title" style="margin-block-end: 0.5rem;">Also archived to Google Sheets</p>
+  <dl class="extra-metrics-grid">
+    {% for key, val in extra_metrics.items() %}
+    {% if val %}
+    <div>
+      <dt>{{ extra_metric_labels[key] }}</dt>
+      <dd>{{ val }}</dd>
+    </div>
+    {% endif %}
+    {% endfor %}
+  </dl>
+</section>
+{% endif %}
+
 <div class="actions-row">
   <a href="/" class="btn btn-text">Submit another response</a>
 </div>

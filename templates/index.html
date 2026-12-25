@@ -62,10 +62,28 @@
     </div>
     <a href="/" class="btn btn-secondary">Refresh Biometrics</a>
   </div>
+  {% if extra_metrics_count %}
+  <details class="extra-metrics-details">
+    <summary>Sheet-only biometrics captured ({{ extra_metrics_count }})</summary>
+    <dl class="extra-metrics-grid">
+      {% for key, val in extra_metrics.items() %}
+      {% if val %}
+      <div>
+        <dt>{{ extra_metric_labels[key] }}</dt>
+        <dd>{{ val }}</dd>
+      </div>
+      {% endif %}
+      {% endfor %}
+    </dl>
+  </details>
+  {% endif %}
 </section>
 
 <form id="reflection-form" method="POST" action="/submit" aria-labelledby="form-heading">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  {% for key, val in extra_metrics.items() %}
+  <input type="hidden" name="{{ key }}" value="{{ val }}">
+  {% endfor %}
 
   <!-- 1. Date -->
   <div class="card">

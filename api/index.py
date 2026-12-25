@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
 import os
 import re
 import secrets
@@ -40,6 +41,30 @@ SYMPTOM_OPTIONS: list[str] = [
     "Sweating",
     "Temperature Dysregulation",
 ]
+
+EXTRA_METRIC_KEYS: tuple[str, ...] = (
+    "resting_hr_bpm",
+    "sleep_deep_min",
+    "sleep_rem_min",
+    "sleep_awake_min",
+    "sleep_efficiency_pct",
+    "skin_temp_delta_c",
+    "respiratory_rate",
+    "spo2_pct",
+    "steps",
+)
+
+EXTRA_METRIC_LABELS: dict[str, str] = {
+    "resting_hr_bpm": "Resting HR (bpm)",
+    "sleep_deep_min": "Sleep Deep (min)",
+    "sleep_rem_min": "Sleep REM (min)",
+    "sleep_awake_min": "Sleep Awake (min)",
+    "sleep_efficiency_pct": "Sleep Efficiency (%)",
+    "skin_temp_delta_c": "Skin Temp Delta (°C)",
+    "respiratory_rate": "Respiratory Rate",
+    "spo2_pct": "SpO2 (%)",
+    "steps": "Steps",
+}
 
 
 @app.exception_handler(auth.AuthRedirectError)
@@ -229,6 +254,7 @@ async def bridge_entry(
     wake_time: str = "",
     hours_slept: str = "",
     hrv_ms: str = "",
+    extra: str = "",
     sig: str = "",
 ) -> Any:
     if not auth.verify_bridge_signature(
@@ -239,6 +265,7 @@ async def bridge_entry(
         hours_slept=hours_slept,
         hrv_ms=hrv_ms,
         sig=sig,
+        extra=extra,
     ):
         return HTMLResponse(
             content="<h1>403 Forbidden</h1><p>Invalid or expired bridge signature.</p>",
@@ -252,6 +279,18 @@ async def bridge_entry(
             status_code=500,
         )
 
+    extra_data: dict[str, str] = {}
+    if extra:
+        try:
+            parsed_extra = json.loads(extra)
+            if isinstance(parsed_extra, dict):
+                for key in EXTRA_METRIC_KEYS:
+                    val = parsed_extra.get(key)
+                    if val is not None and str(val).strip() != "":
+                        extra_data[key] = str(val).strip()
+        except ValueError:
+            pass
+
     session_data = {
         "mode": "bridge",
         "email": allowed_email,
@@ -262,6 +301,7 @@ async def bridge_entry(
             "wake_time": wake_time.strip(),
             "hours_slept": hours_slept.strip(),
             "hrv_ms": hrv_ms.strip(),
+            **extra_data,
         },
     }
     response = RedirectResponse(url="/", status_code=303)
@@ -367,6 +407,23 @@ async def index(
         "notes": "",
     }
 
+    if session.get("mode") == "bridge":
+        bio = session.get("bridge_biometrics") or {}
+        extra_metrics = {key: str(bio.get(key, "")).strip() for key in EXTRA_METRIC_KEYS}
+    else:
+        extra_metrics = {
+            "resting_hr_bpm": str(biometrics.resting_hr_bpm) if biometrics.resting_hr_bpm is not None else "",
+            "sleep_deep_min": str(biometrics.sleep_deep_min) if biometrics.sleep_deep_min is not None else "",
+            "sleep_rem_min": str(biometrics.sleep_rem_min) if biometrics.sleep_rem_min is not None else "",
+            "sleep_awake_min": str(biometrics.sleep_awake_min) if biometrics.sleep_awake_min is not None else "",
+            "sleep_efficiency_pct": f"{biometrics.sleep_efficiency_pct:.1f}" if biometrics.sleep_efficiency_pct is not None else "",
+            "skin_temp_delta_c": f"{biometrics.skin_temp_delta_c:.2f}" if biometrics.skin_temp_delta_c is not None else "",
+            "respiratory_rate": f"{biometrics.respiratory_rate:.1f}" if biometrics.respiratory_rate is not None else "",
+            "spo2_pct": f"{biometrics.spo2_pct:.1f}" if biometrics.spo2_pct is not None else "",
+            "steps": str(biometrics.steps) if biometrics.steps is not None else "",
+        }
+    extra_metrics_count = sum(1 for v in extra_metrics.values() if v)
+
     return templates.TemplateResponse(
         request=request,
         name="index.html",
@@ -381,6 +438,9 @@ async def index(
             "hrv_autofilled": biometrics.hrv_autofilled,
             "symptom_options": SYMPTOM_OPTIONS,
             "form_values": form_values,
+            "extra_metrics": extra_metrics,
+            "extra_metric_labels": EXTRA_METRIC_LABELS,
+            "extra_metrics_count": extra_metrics_count,
         },
     )
 
@@ -504,6 +564,15 @@ async def submit(
     symptoms_other: str = Form(""),
     medication_change: str = Form(""),
     notes: str = Form(""),
+    resting_hr_bpm: str = Form(""),
+    sleep_deep_min: str = Form(""),
+    sleep_rem_min: str = Form(""),
+    sleep_awake_min: str = Form(""),
+    sleep_efficiency_pct: str = Form(""),
+    skin_temp_delta_c: str = Form(""),
+    respiratory_rate: str = Form(""),
+    spo2_pct: str = Form(""),
+    steps: str = Form(""),
     session: dict[str, Any] = Depends(auth.get_valid_session),
 ) -> HTMLResponse:
     if not auth.verify_csrf_token(session["email"], csrf_token):
@@ -511,6 +580,19 @@ async def submit(
             content="<h1>403 Forbidden</h1><p>Invalid CSRF token. Please reload the form and try again.</p>",
             status_code=403,
         )
+
+    extra_metrics: dict[str, str] = {
+        "resting_hr_bpm": resting_hr_bpm.strip(),
+        "sleep_deep_min": sleep_deep_min.strip(),
+        "sleep_rem_min": sleep_rem_min.strip(),
+        "sleep_awake_min": sleep_awake_min.strip(),
+        "sleep_efficiency_pct": sleep_efficiency_pct.strip(),
+        "skin_temp_delta_c": skin_temp_delta_c.strip(),
+        "respiratory_rate": respiratory_rate.strip(),
+        "spo2_pct": spo2_pct.strip(),
+        "steps": steps.strip(),
+    }
+    extra_metrics_count = sum(1 for v in extra_metrics.values() if v)
 
     cleaned, errors = _validate_submission(
         date_val=date,
@@ -543,6 +625,9 @@ async def submit(
                 "hrv_autofilled": False,
                 "symptom_options": SYMPTOM_OPTIONS,
                 "form_values": cleaned,
+                "extra_metrics": extra_metrics,
+                "extra_metric_labels": EXTRA_METRIC_LABELS,
+                "extra_metrics_count": extra_metrics_count,
             },
             status_code=422,
         )
@@ -571,6 +656,7 @@ async def submit(
         cleaned["notes"],
         "Yes" if doctor_result.submitted else "No",
         submitted_at,
+        *[extra_metrics[k] for k in EXTRA_METRIC_KEYS],
     ]
     if session.get("mode") == "bridge" or (
         not session.get("sheets_access_token") and sheets.is_webhook_configured()
@@ -591,5 +677,8 @@ async def submit(
             "sheets_saved": sheets_saved,
             "sheets_error": sheets_error,
             "doctor_result": doctor_result,
+            "extra_metrics": extra_metrics,
+            "extra_metric_labels": EXTRA_METRIC_LABELS,
+            "extra_metrics_count": extra_metrics_count,
         },
     )

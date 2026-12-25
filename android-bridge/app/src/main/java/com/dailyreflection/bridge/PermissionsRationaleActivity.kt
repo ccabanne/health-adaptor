@@ -21,9 +21,10 @@ class PermissionsRationaleActivity : ComponentActivity() {
             setTextColor(Color.parseColor("#202124"))
         })
         layout.addView(TextView(this).apply {
-            text = "This personal app reads only your most recent night's Sleep and Heart Rate Variability (HRV) " +
-                "from Health Connect solely to pre-fill your own Daily Reflection web form. Data is never shared " +
-                "with third parties, advertisers, or analytics services."
+            text = "This personal app reads Sleep (including stages), HRV, Resting Heart Rate, " +
+                "Skin Temperature, Respiratory Rate, Blood Oxygen (SpO2), and daily Steps from " +
+                "Health Connect solely to pre-fill and archive your own Daily Reflection log. " +
+                "Data is never shared with third parties, advertisers, or analytics services."
             textSize = 15f
             setTextColor(Color.parseColor("#5F6368"))
             setPadding(0, pad / 2, 0, 0)
