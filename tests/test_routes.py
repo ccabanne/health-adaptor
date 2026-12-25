@@ -282,3 +282,72 @@ def test_pwa_manifest_and_icons():
         assert r_png.status_code == 200
         assert r_png.headers["content-type"] == "image/png"
         assert r_png.content.startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_index_caches_verified_headers_per_spreadsheet_and_tab(monkeypatch):
+    client, _csrf = _authed_client(monkeypatch)
+    monkeypatch.setenv("SPREADSHEET_ID", "cache-test-sheet-1")
+    monkeypatch.setenv("SHEET_NAME", "Reflections")
+    index.clear_verified_sheet_headers_cache()
+
+    ensure_calls = 0
+    check_calls = 0
+
+    async def fake_biometrics(access_token, tz_name=None, target_date=None, client=None):
+        return health.BiometricsResult(date_str="2026-12-24")
+
+    async def fake_ensure_headers(access_token, **kwargs):
+        nonlocal ensure_calls
+        ensure_calls += 1
+        return True, None
+
+    async def fake_check_logged(access_token, today_str, **kwargs):
+        nonlocal check_calls
+        check_calls += 1
+        return False, None
+
+    monkeypatch.setattr(index.health, "fetch_biometrics", fake_biometrics)
+    monkeypatch.setattr(index.sheets, "ensure_headers", fake_ensure_headers)
+    monkeypatch.setattr(index.sheets, "check_already_logged", fake_check_logged)
+
+    assert client.get("/").status_code == 200
+    assert client.get("/").status_code == 200
+    assert ensure_calls == 1
+    assert check_calls == 2
+
+    # Switching SHEET_NAME triggers a fresh verification
+    monkeypatch.setenv("SHEET_NAME", "Reflections2")
+    assert client.get("/").status_code == 200
+    assert ensure_calls == 2
+    assert check_calls == 3
+    index.clear_verified_sheet_headers_cache()
+
+
+def test_index_short_circuits_check_already_logged_when_ensure_headers_network_fails(monkeypatch):
+    client, _csrf = _authed_client(monkeypatch)
+    monkeypatch.setenv("SPREADSHEET_ID", "hang-test-sheet-1")
+    monkeypatch.setenv("SHEET_NAME", "Reflections")
+    index.clear_verified_sheet_headers_cache()
+
+    check_called = False
+
+    async def fake_biometrics(access_token, tz_name=None, target_date=None, client=None):
+        return health.BiometricsResult(date_str="2026-12-24")
+
+    async def failing_ensure_headers(access_token, **kwargs):
+        return False, "Network error updating Google Sheets headers: timed out"
+
+    async def fail_if_check_called(access_token, today_str, **kwargs):
+        nonlocal check_called
+        check_called = True
+        raise AssertionError("check_already_logged should be short-circuited after network error")
+
+    monkeypatch.setattr(index.health, "fetch_biometrics", fake_biometrics)
+    monkeypatch.setattr(index.sheets, "ensure_headers", failing_ensure_headers)
+    monkeypatch.setattr(index.sheets, "check_already_logged", fail_if_check_called)
+
+    resp = client.get("/")
+    assert resp.status_code == 200
+    assert check_called is False
+    assert "Network error updating Google Sheets headers" in resp.text
+    index.clear_verified_sheet_headers_cache()

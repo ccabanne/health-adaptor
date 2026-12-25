@@ -5,15 +5,20 @@ import logging
 import os
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
-from typing import Any
+from typing import Any, Awaitable, TypeVar
 from zoneinfo import ZoneInfo
 
 import httpx
+
+from api import http_client
 
 logger = logging.getLogger(__name__)
 
 HEALTH_API_BASE = "https://health.googleapis.com/v4"
 HTTP_TIMEOUT_SECONDS = 15.0
+OPTIONAL_METRIC_TIMEOUT_SECONDS = 2.0
+
+_T = TypeVar("_T")
 
 
 @dataclass
@@ -64,9 +69,10 @@ def _parse_iso_to_local_hhmm(iso_str: str, tz: ZoneInfo) -> str | None:
 def _parse_iso_sort_key(iso_str: str) -> datetime:
     if not iso_str or not isinstance(iso_str, str):
         return datetime.min
-    normalized = iso_str[:-1] + "+00:00" if iso_str.endswith("Z") else iso_str
     try:
-        dt = datetime.fromisoformat(normalized)
+        if iso_str.endswith("Z"):
+            return datetime.fromisoformat(iso_str[:-1])
+        dt = datetime.fromisoformat(iso_str)
         return dt.replace(tzinfo=None) if dt.tzinfo else dt
     except ValueError:
         return datetime.min
@@ -94,7 +100,12 @@ async def fetch_sleep(
     }
 
     try:
-        resp = await client.get(url, headers=headers, params=params)
+        resp = await client.get(
+            url,
+            headers=headers,
+            params=params,
+            timeout=HTTP_TIMEOUT_SECONDS,
+        )
     except httpx.HTTPError as exc:
         logger.warning("Sleep API request failed: %s", exc)
         return None, "Could not reach Google Health for sleep data. Please enter it manually."
@@ -124,11 +135,14 @@ async def fetch_sleep(
     if not main_sleeps:
         return None, "No main sleep record found for today yet. You can enter it manually."
 
-    main_sleeps.sort(
-        key=lambda s: _parse_iso_sort_key((s.get("interval") or {}).get("endTime", "")),
-        reverse=True,
+    chosen = (
+        main_sleeps[0]
+        if len(main_sleeps) == 1
+        else max(
+            main_sleeps,
+            key=lambda s: _parse_iso_sort_key((s.get("interval") or {}).get("endTime", "")),
+        )
     )
-    chosen = main_sleeps[0]
     interval = chosen.get("interval") or {}
     summary = chosen.get("summary") or {}
 
@@ -153,6 +167,8 @@ async def fetch_sleep(
         except (TypeError, ValueError):
             sleep_efficiency_pct = None
 
+    need_awake_stages = summary.get("minutesAwake") is None
+    relevant_stage_types = ("DEEP", "REM", "AWAKE") if need_awake_stages else ("DEEP", "REM")
     deep_sec = 0.0
     rem_sec = 0.0
     awake_sec = 0.0
@@ -162,10 +178,17 @@ async def fetch_sleep(
     for stage in chosen.get("stages") or []:
         if not isinstance(stage, dict):
             continue
-        stage_type = str(stage.get("type", "")).upper()
+        raw_type = stage.get("type")
+        if not raw_type:
+            continue
+        stage_type = raw_type.upper() if isinstance(raw_type, str) else str(raw_type).upper()
+        if stage_type not in relevant_stage_types:
+            continue
         st = _parse_iso_sort_key(stage.get("startTime", ""))
+        if st == datetime.min:
+            continue
         et = _parse_iso_sort_key(stage.get("endTime", ""))
-        if st == datetime.min or et == datetime.min or et <= st:
+        if et == datetime.min or et <= st:
             continue
         dur = (et - st).total_seconds()
         if stage_type == "DEEP":
@@ -224,7 +247,12 @@ async def fetch_hrv(
     params = {"filter": hrv_filter}
 
     try:
-        resp = await client.get(url, headers=headers, params=params)
+        resp = await client.get(
+            url,
+            headers=headers,
+            params=params,
+            timeout=HTTP_TIMEOUT_SECONDS,
+        )
     except httpx.HTTPError as exc:
         logger.warning("HRV API request failed: %s", exc)
         return None, "Could not reach Google Health for HRV data. Please enter it manually."
@@ -266,7 +294,7 @@ async def _fetch_daily_metric(
     client: httpx.AsyncClient,
     data_type: str,
     filter_prefix: str,
-) -> list[dict[str, Any]]:
+) -> list[Any]:
     tomorrow = today + timedelta(days=1)
     url = f"{HEALTH_API_BASE}/users/me/dataTypes/{data_type}/dataPoints"
     headers = {
@@ -280,7 +308,12 @@ async def _fetch_daily_metric(
         )
     }
     try:
-        resp = await client.get(url, headers=headers, params=params)
+        resp = await client.get(
+            url,
+            headers=headers,
+            params=params,
+            timeout=OPTIONAL_METRIC_TIMEOUT_SECONDS,
+        )
     except httpx.HTTPError as exc:
         logger.warning("%s API request failed: %s", data_type, exc)
         return []
@@ -288,9 +321,10 @@ async def _fetch_daily_metric(
         logger.warning("%s API returned status %s: %s", data_type, resp.status_code, resp.text[:500])
         return []
     try:
-        return [dp for dp in (resp.json().get("dataPoints") or []) if isinstance(dp, dict)]
+        points = resp.json().get("dataPoints")
     except ValueError:
         return []
+    return points if isinstance(points, list) else []
 
 
 async def fetch_resting_hr(
@@ -302,6 +336,8 @@ async def fetch_resting_hr(
         access_token, today, client, "daily-resting-heart-rate", "daily_resting_heart_rate"
     )
     for dp in points:
+        if not isinstance(dp, dict):
+            continue
         obj = (
             dp.get("dailyRestingHeartRate")
             if isinstance(dp.get("dailyRestingHeartRate"), dict)
@@ -329,6 +365,8 @@ async def fetch_skin_temp(
         "daily_sleep_temperature_derivations",
     )
     for dp in points:
+        if not isinstance(dp, dict):
+            continue
         obj = (
             dp.get("dailySleepTemperatureDerivations")
             if isinstance(dp.get("dailySleepTemperatureDerivations"), dict)
@@ -353,6 +391,8 @@ async def fetch_respiratory_rate(
         access_token, today, client, "daily-respiratory-rate", "daily_respiratory_rate"
     )
     for dp in points:
+        if not isinstance(dp, dict):
+            continue
         obj = (
             dp.get("dailyRespiratoryRate")
             if isinstance(dp.get("dailyRespiratoryRate"), dict)
@@ -376,6 +416,8 @@ async def fetch_spo2(
         access_token, today, client, "daily-oxygen-saturation", "daily_oxygen_saturation"
     )
     for dp in points:
+        if not isinstance(dp, dict):
+            continue
         obj = (
             dp.get("dailyOxygenSaturation")
             if isinstance(dp.get("dailyOxygenSaturation"), dict)
@@ -415,7 +457,12 @@ async def fetch_steps(
         "windowSizeDays": 1,
     }
     try:
-        resp = await client.post(url, headers=headers, json=body)
+        resp = await client.post(
+            url,
+            headers=headers,
+            json=body,
+            timeout=OPTIONAL_METRIC_TIMEOUT_SECONDS,
+        )
     except httpx.HTTPError as exc:
         logger.warning("steps dailyRollUp request failed: %s", exc)
         return None
@@ -438,6 +485,17 @@ async def fetch_steps(
     return None
 
 
+async def _with_optional_timeout(
+    coro: Awaitable[_T | None],
+    metric_name: str,
+) -> _T | None:
+    try:
+        return await asyncio.wait_for(coro, timeout=OPTIONAL_METRIC_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        logger.warning("%s timed out after %.1fs", metric_name, OPTIONAL_METRIC_TIMEOUT_SECONDS)
+        return None
+
+
 async def fetch_biometrics(
     access_token: str,
     tz_name: str | None = None,
@@ -447,52 +505,48 @@ async def fetch_biometrics(
     today, tz = get_local_date(tz_name=tz_name, target_date=target_date)
     result = BiometricsResult(date_str=today.isoformat())
 
-    async def _run(http_client: httpx.AsyncClient) -> None:
-        (
-            (sleep_data, sleep_warning),
-            (hrv_val, hrv_warning),
-            rhr_val,
-            skin_temp_val,
-            resp_rate_val,
-            spo2_val,
-            steps_val,
-        ) = await asyncio.gather(
-            fetch_sleep(access_token, today, tz, http_client),
-            fetch_hrv(access_token, today, http_client),
-            fetch_resting_hr(access_token, today, http_client),
-            fetch_skin_temp(access_token, today, http_client),
-            fetch_respiratory_rate(access_token, today, http_client),
-            fetch_spo2(access_token, today, http_client),
-            fetch_steps(access_token, today, http_client),
-        )
-        if sleep_data:
-            result.bedtime = sleep_data.get("bedtime")
-            result.wake_time = sleep_data.get("wake_time")
-            result.hours_slept = sleep_data.get("hours_slept")
-            result.sleep_deep_min = sleep_data.get("sleep_deep_min")
-            result.sleep_rem_min = sleep_data.get("sleep_rem_min")
-            result.sleep_awake_min = sleep_data.get("sleep_awake_min")
-            result.sleep_efficiency_pct = sleep_data.get("sleep_efficiency_pct")
-            result.sleep_autofilled = True
-        elif sleep_warning:
-            result.warnings.append(sleep_warning)
+    http_cli = client if client is not None else http_client.get_shared_client()
+    (
+        (sleep_data, sleep_warning),
+        (hrv_val, hrv_warning),
+        rhr_val,
+        skin_temp_val,
+        resp_rate_val,
+        spo2_val,
+        steps_val,
+    ) = await asyncio.gather(
+        fetch_sleep(access_token, today, tz, http_cli),
+        fetch_hrv(access_token, today, http_cli),
+        _with_optional_timeout(fetch_resting_hr(access_token, today, http_cli), "resting_hr_bpm"),
+        _with_optional_timeout(fetch_skin_temp(access_token, today, http_cli), "skin_temp_delta_c"),
+        _with_optional_timeout(
+            fetch_respiratory_rate(access_token, today, http_cli), "respiratory_rate"
+        ),
+        _with_optional_timeout(fetch_spo2(access_token, today, http_cli), "spo2_pct"),
+        _with_optional_timeout(fetch_steps(access_token, today, http_cli), "steps"),
+    )
+    if sleep_data:
+        result.bedtime = sleep_data.get("bedtime")
+        result.wake_time = sleep_data.get("wake_time")
+        result.hours_slept = sleep_data.get("hours_slept")
+        result.sleep_deep_min = sleep_data.get("sleep_deep_min")
+        result.sleep_rem_min = sleep_data.get("sleep_rem_min")
+        result.sleep_awake_min = sleep_data.get("sleep_awake_min")
+        result.sleep_efficiency_pct = sleep_data.get("sleep_efficiency_pct")
+        result.sleep_autofilled = True
+    elif sleep_warning:
+        result.warnings.append(sleep_warning)
 
-        if hrv_val is not None:
-            result.hrv_ms = hrv_val
-            result.hrv_autofilled = True
-        elif hrv_warning:
-            result.warnings.append(hrv_warning)
+    if hrv_val is not None:
+        result.hrv_ms = hrv_val
+        result.hrv_autofilled = True
+    elif hrv_warning:
+        result.warnings.append(hrv_warning)
 
-        result.resting_hr_bpm = rhr_val
-        result.skin_temp_delta_c = skin_temp_val
-        result.respiratory_rate = resp_rate_val
-        result.spo2_pct = spo2_val
-        result.steps = steps_val
-
-    if client is not None:
-        await _run(client)
-    else:
-        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as owned_client:
-            await _run(owned_client)
+    result.resting_hr_bpm = rhr_val
+    result.skin_temp_delta_c = skin_temp_val
+    result.respiratory_rate = resp_rate_val
+    result.spo2_pct = spo2_val
+    result.steps = steps_val
 
     return result

@@ -12,6 +12,8 @@ from typing import Any
 
 import httpx
 
+from api import http_client
+
 logger = logging.getLogger(__name__)
 
 HTTP_TIMEOUT_SECONDS = 45.0
@@ -560,10 +562,10 @@ async def generate_llm_summary(
         model if model is not None else os.getenv("LLM_MODEL", "")
     ).strip() or DEFAULT_MODELS[prov]
 
-    async def _call(http_client: httpx.AsyncClient) -> LLMResult:
+    async def _call(http_cli: httpx.AsyncClient) -> LLMResult:
         if prov == "gemini":
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{chosen_model}:generateContent"
-            resp = await http_client.post(
+            resp = await http_cli.post(
                 url,
                 headers={
                     "Content-Type": "application/json",
@@ -574,6 +576,7 @@ async def generate_llm_summary(
                     "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
                     "generationConfig": {"temperature": 0.3},
                 },
+                timeout=HTTP_TIMEOUT_SECONDS,
             )
             if resp.status_code != 200:
                 logger.warning("Gemini API HTTP %s: %s", resp.status_code, resp.text[:1000])
@@ -587,7 +590,7 @@ async def generate_llm_summary(
             return LLMResult(text=text, provider=prov, model=chosen_model)
 
         if prov == "anthropic":
-            resp = await http_client.post(
+            resp = await http_cli.post(
                 "https://api.anthropic.com/v1/messages",
                 headers={
                     "Content-Type": "application/json",
@@ -600,6 +603,7 @@ async def generate_llm_summary(
                     "system": system_prompt,
                     "messages": [{"role": "user", "content": user_prompt}],
                 },
+                timeout=HTTP_TIMEOUT_SECONDS,
             )
             if resp.status_code != 200:
                 logger.warning("Anthropic API HTTP %s: %s", resp.status_code, resp.text[:1000])
@@ -610,7 +614,7 @@ async def generate_llm_summary(
             return LLMResult(text=text, provider=prov, model=chosen_model)
 
         # openai
-        resp = await http_client.post(
+        resp = await http_cli.post(
             "https://api.openai.com/v1/chat/completions",
             headers={
                 "Content-Type": "application/json",
@@ -624,6 +628,7 @@ async def generate_llm_summary(
                 ],
                 "temperature": 0.3,
             },
+            timeout=HTTP_TIMEOUT_SECONDS,
         )
         if resp.status_code != 200:
             logger.warning("OpenAI API HTTP %s: %s", resp.status_code, resp.text[:1000])
@@ -635,11 +640,9 @@ async def generate_llm_summary(
         text = str((choices[0].get("message") or {}).get("content", "")).strip()
         return LLMResult(text=text, provider=prov, model=chosen_model)
 
+    http_cli = client if client is not None else http_client.get_shared_client()
     try:
-        if client is not None:
-            return await _call(client)
-        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as owned_client:
-            return await _call(owned_client)
+        return await _call(http_cli)
     except httpx.HTTPError as exc:
         logger.warning("LLM request failed (%s/%s): %s", prov, chosen_model, exc)
         return LLMResult("", prov, chosen_model, f"Network error calling {prov}: {exc}")

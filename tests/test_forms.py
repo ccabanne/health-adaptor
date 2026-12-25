@@ -162,3 +162,68 @@ def test_submit_doctor_form_prefill_link_mode_skips_post():
     assert result.submitted is False
     assert result.prefill_url is not None
     assert "FORM123/viewform?usp=pp_url" in result.prefill_url
+
+
+def test_submit_doctor_form_timeout_falls_back_to_prefill_url():
+    import time
+
+    async def slow_handler(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(1.0)
+        return httpx.Response(200)
+
+    transport = httpx.MockTransport(slow_handler)
+
+    async def _run():
+        async with httpx.AsyncClient(transport=transport) as client:
+            return await forms.submit_doctor_form(
+                SAMPLE_SUBMISSION,
+                form_id="FORM123",
+                mode="direct_post",
+                field_map=SAMPLE_MAP,
+                client=client,
+                timeout=0.05,
+            )
+
+    t0 = time.monotonic()
+    result = asyncio.run(_run())
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.5
+    assert result.submitted is False
+    assert result.prefill_url is not None
+    assert "FORM123/viewform?usp=pp_url" in result.prefill_url
+    assert result.error is not None
+
+
+def test_submit_doctor_form_direct_post_200_skips_prefill_url_build(monkeypatch):
+    def fail_prefill(*args, **kwargs):
+        raise AssertionError("build_prefill_url should not be called on 200 direct_post")
+
+    monkeypatch.setattr(forms, "build_prefill_url", fail_prefill)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="Recorded")
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await forms.submit_doctor_form(
+                SAMPLE_SUBMISSION,
+                form_id="FORM123",
+                mode="direct_post",
+                field_map=SAMPLE_MAP,
+                client=client,
+            )
+
+    result = asyncio.run(_run())
+    assert result.submitted is True
+    assert result.prefill_url is None
+
+
+def test_parse_field_map_caches_respects_env_changes_and_returns_copy(monkeypatch):
+    monkeypatch.setenv("DOCTOR_FORM_FIELD_MAP", '{"notes":"entry.1"}')
+    first = forms.parse_field_map()
+    assert first == {"notes": "entry.1"}
+    first["notes"] = "mutated"
+    assert forms.parse_field_map() == {"notes": "entry.1"}
+
+    monkeypatch.setenv("DOCTOR_FORM_FIELD_MAP", '{"notes":"entry.2","hrv_ms":"entry.3"}')
+    assert forms.parse_field_map() == {"notes": "entry.2", "hrv_ms": "entry.3"}

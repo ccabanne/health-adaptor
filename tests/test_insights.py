@@ -712,3 +712,121 @@ def test_weekly_digest_auth_and_payload_validation(monkeypatch):
     )
     assert r_bad_rows.status_code == 400
     assert llm_called is False
+
+
+def test_insights_oauth_prefers_direct_sheets_api_over_webhook(monkeypatch):
+    index.clear_recent_rows_cache()
+    _client, csrf = _setup_env(monkeypatch)
+    now = int(time.time())
+    oauth_session = {
+        "email": "owner@gmail.com",
+        "health_access_token": "h-tok",
+        "health_refresh_token": "h-ref",
+        "health_expires_at": now + 3600,
+        "sheets_access_token": "s-tok",
+        "sheets_refresh_token": "s-ref",
+        "sheets_expires_at": now + 3600,
+    }
+    client = TestClient(index.app, follow_redirects=False)
+    client.cookies.set(auth.COOKIE_NAME, auth.encrypt_session(oauth_session))
+
+    direct_reads = 0
+    direct_digests = 0
+
+    async def fake_direct_read(access_token, limit=60, **kwargs):
+        nonlocal direct_reads
+        assert access_token == "s-tok"
+        direct_reads += 1
+        return SAMPLE_ROWS, None
+
+    async def fail_webhook_read(*args, **kwargs):
+        raise AssertionError("OAuth session should prefer direct Sheets API over webhook")
+
+    async def fake_llm(sys_prompt, usr_prompt, **kwargs):
+        return insights.LLMResult(
+            text="## 7-Day Snapshot vs. 30-Day Baseline\n- Direct Sheets OK.",
+            provider="gemini",
+            model="gemini-flash-latest",
+        )
+
+    async def fake_direct_digest(access_token, row_values, **kwargs):
+        nonlocal direct_digests
+        assert access_token == "s-tok"
+        direct_digests += 1
+        return True, None
+
+    async def fail_webhook_digest(*args, **kwargs):
+        raise AssertionError("OAuth session should prefer direct append_digest over webhook")
+
+    monkeypatch.setattr(index.sheets, "read_reflections", fake_direct_read)
+    monkeypatch.setattr(index.sheets, "read_reflections_via_webhook", fail_webhook_read)
+    monkeypatch.setattr(index.insights, "generate_llm_summary", fake_llm)
+    monkeypatch.setattr(index.sheets, "append_digest", fake_direct_digest)
+    monkeypatch.setattr(index.sheets, "append_digest_via_webhook", fail_webhook_digest)
+
+    r_get = client.get("/insights")
+    assert r_get.status_code == 200
+    assert direct_reads == 1
+
+    r_post = client.post(
+        "/insights/generate",
+        data={"csrf_token": csrf, "save_to_sheet": "1"},
+    )
+    assert r_post.status_code == 200
+    assert "Direct Sheets OK." in r_post.text
+    assert direct_reads == 1
+    assert direct_digests == 1
+
+
+def test_insights_generate_falls_back_to_webhook_when_direct_fails_and_vice_versa(monkeypatch):
+    index.clear_recent_rows_cache()
+    _client, csrf = _setup_env(monkeypatch)
+    now = int(time.time())
+    oauth_session = {
+        "email": "owner@gmail.com",
+        "health_access_token": "h-tok",
+        "health_refresh_token": "h-ref",
+        "health_expires_at": now + 3600,
+        "sheets_access_token": "s-tok",
+        "sheets_refresh_token": "s-ref",
+        "sheets_expires_at": now + 3600,
+    }
+    client = TestClient(index.app, follow_redirects=False)
+    client.cookies.set(auth.COOKIE_NAME, auth.encrypt_session(oauth_session))
+
+    webhook_digest_calls = 0
+
+    async def failing_direct_read(access_token, limit=60, **kwargs):
+        return [], "Google Sheets SPREADSHEET_ID is not configured."
+
+    async def working_webhook_read(limit=60, **kwargs):
+        return SAMPLE_ROWS, None
+
+    async def fake_llm(sys_prompt, usr_prompt, **kwargs):
+        return insights.LLMResult(
+            text="## 7-Day Snapshot vs. 30-Day Baseline\n- Fallback OK.",
+            provider="gemini",
+            model="gemini-flash-latest",
+        )
+
+    async def failing_direct_digest(access_token, row_values, **kwargs):
+        return False, "Google Sheets SPREADSHEET_ID is not configured."
+
+    async def working_webhook_digest(row_values, **kwargs):
+        nonlocal webhook_digest_calls
+        webhook_digest_calls += 1
+        return True, None
+
+    monkeypatch.setattr(index.sheets, "read_reflections", failing_direct_read)
+    monkeypatch.setattr(index.sheets, "read_reflections_via_webhook", working_webhook_read)
+    monkeypatch.setattr(index.insights, "generate_llm_summary", fake_llm)
+    monkeypatch.setattr(index.sheets, "append_digest", failing_direct_digest)
+    monkeypatch.setattr(index.sheets, "append_digest_via_webhook", working_webhook_digest)
+
+    resp = client.post(
+        "/insights/generate",
+        data={"csrf_token": csrf, "save_to_sheet": "1"},
+    )
+    assert resp.status_code == 200
+    assert "Fallback OK." in resp.text
+    assert webhook_digest_calls == 1

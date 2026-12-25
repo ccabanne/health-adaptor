@@ -604,3 +604,125 @@ def test_check_already_logged_corrupt_non_json_and_network_errors():
     (rows, read_err), (chk_found, chk_err) = asyncio.run(_run_timeout())
     assert rows == [] and read_err is not None and "Network error" in read_err
     assert chk_found is False and chk_err is not None
+
+
+def test_append_digest_optimistic_single_rtt_when_tab_exists():
+    calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.raw_path.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={"updates": {"updatedRows": 1, "updatedRange": "'Digests'!A2:F2"}},
+        )
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await sheets.append_digest(
+                "tok",
+                ["2026-12-24", "on_demand", "gemini/flash", "7 / 30", "Summary", "{}"],
+                digest_sheet_name="Digests",
+                spreadsheet_id="sheet123",
+                client=client,
+            )
+
+    ok, err = asyncio.run(_run())
+    assert ok is True
+    assert err is None
+    assert len(calls) == 1
+    assert calls[0][0] == "POST"
+    assert ":append" in calls[0][1]
+
+
+def test_append_digest_creates_missing_tab_and_headers_on_http_400():
+    calls: list[tuple[str, str]] = []
+    appended_payloads: list[dict] = []
+    append_attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal append_attempts
+        path = request.url.raw_path.decode("utf-8")
+        calls.append((request.method, path))
+        if ":append" in path:
+            append_attempts += 1
+            appended_payloads.append(json.loads(request.content))
+            if append_attempts == 1:
+                return httpx.Response(
+                    400,
+                    json={"error": {"message": "Unable to parse range: 'Digests'!A:F"}},
+                )
+            return httpx.Response(
+                200,
+                json={"updates": {"updatedRows": 2, "updatedRange": "'Digests'!A1:F2"}},
+            )
+        if ":batchUpdate" in path:
+            body = json.loads(request.content)
+            assert body == {"requests": [{"addSheet": {"properties": {"title": "Digests"}}}]}
+            return httpx.Response(200, json={})
+        return httpx.Response(500)
+
+    row = ["2026-12-24", "on_demand", "gemini/flash", "7 / 30", "Summary", "{}"]
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await sheets.append_digest(
+                "tok",
+                row,
+                digest_sheet_name="Digests",
+                spreadsheet_id="sheet123",
+                client=client,
+            )
+
+    ok, err = asyncio.run(_run())
+    assert ok is True
+    assert err is None
+    assert [m for m, _ in calls] == ["POST", "POST", "POST"]
+    assert appended_payloads[0] == {"values": [row]}
+    assert appended_payloads[1] == {"values": [sheets.DIGEST_HEADERS, row]}
+
+
+def test_append_digest_inserts_header_row_when_written_to_empty_tab_row1():
+    sequence: list[str] = []
+    written_headers: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.raw_path.decode("utf-8")
+        if request.method == "POST" and ":append" in path:
+            sequence.append("APPEND")
+            return httpx.Response(
+                200,
+                json={"updates": {"updatedRows": 1, "updatedRange": "'Digests'!A1:F1"}},
+            )
+        if request.method == "GET":
+            sequence.append("GET_META")
+            return httpx.Response(
+                200,
+                json={"sheets": [{"properties": {"sheetId": 7, "title": "Digests"}}]},
+            )
+        if request.method == "POST" and ":batchUpdate" in path:
+            sequence.append("INSERT_ROW")
+            body = json.loads(request.content)
+            assert body["requests"][0]["insertDimension"]["range"]["sheetId"] == 7
+            return httpx.Response(200, json={})
+        if request.method == "PUT":
+            nonlocal written_headers
+            sequence.append("PUT_HEADERS")
+            written_headers = json.loads(request.content)
+            return httpx.Response(200, json={"updatedRows": 1})
+        return httpx.Response(500)
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await sheets.append_digest(
+                "tok",
+                ["2026-12-24", "on_demand", "gemini/flash", "7 / 30", "Summary", "{}"],
+                digest_sheet_name="Digests",
+                spreadsheet_id="sheet123",
+                client=client,
+            )
+
+    ok, err = asyncio.run(_run())
+    assert ok is True
+    assert err is None
+    assert sequence == ["APPEND", "GET_META", "INSERT_ROW", "PUT_HEADERS"]
+    assert written_headers == {"values": [sheets.DIGEST_HEADERS]}

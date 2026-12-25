@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import hashlib
 import hmac
 import json
@@ -10,14 +11,14 @@ import secrets
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, AsyncIterator, List, Optional
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Form, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 
-from api import auth, forms, health, insights, sheets
+from api import auth, forms, health, http_client, insights, sheets
 
 load_dotenv()
 
@@ -34,7 +35,34 @@ ICON_SVG = (
     '</svg>'
 )
 
-app = FastAPI(title="Daily Reflection Helper")
+@asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    try:
+        yield
+    finally:
+        await http_client.close_shared_client()
+
+
+app = FastAPI(title="Daily Reflection Helper", lifespan=_lifespan)
+
+_VERIFIED_SHEET_HEADERS: dict[tuple[str, str], float] = {}
+_VERIFIED_HEADERS_TTL_SECONDS = 3600.0
+
+
+def clear_verified_sheet_headers_cache() -> None:
+    _VERIFIED_SHEET_HEADERS.clear()
+
+
+def _is_sheet_network_or_config_error(warning: Optional[str]) -> bool:
+    if not warning:
+        return False
+    lower = warning.lower()
+    return (
+        "network error" in lower
+        or "timed out" in lower
+        or "timeout" in lower
+        or "not configured" in lower
+    )
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
@@ -215,7 +243,8 @@ async def auth_callback(
             status_code=400,
         )
 
-    tokens = await auth.exchange_code_for_tokens(code)
+    shared_client = http_client.get_shared_client()
+    tokens = await auth.exchange_code_for_tokens(code, client=shared_client)
     access_token = tokens.get("access_token")
     if not access_token:
         return HTMLResponse(
@@ -223,8 +252,10 @@ async def auth_callback(
             status_code=502,
         )
 
-    userinfo = await auth.fetch_userinfo(access_token)
-    email = userinfo.get("email", "")
+    email = auth.extract_email_from_id_token(tokens.get("id_token")) or ""
+    if not email:
+        userinfo = await auth.fetch_userinfo(access_token, client=shared_client)
+        email = userinfo.get("email", "")
     if not auth.is_email_allowed(email):
         denied = HTMLResponse(
             content="<h1>403 Forbidden</h1><p>This Google account is not authorized to use this app.</p>",
@@ -390,6 +421,8 @@ async def index(
     today, _tz = health.get_local_date()
     today_str = today.isoformat()
 
+    shared_client = http_client.get_shared_client()
+
     if session.get("mode") == "bridge":
         bio = session.get("bridge_biometrics") or {}
         bio_date = bio.get("date") or today_str
@@ -432,7 +465,10 @@ async def index(
         )
 
         if sheets.is_webhook_configured():
-            already_logged, check_warning = await sheets.check_already_logged_via_webhook(bio_date)
+            already_logged, check_warning = await sheets.check_already_logged_via_webhook(
+                bio_date,
+                client=shared_client,
+            )
             sheet_warnings = [check_warning] if check_warning else []
         else:
             already_logged = False
@@ -441,12 +477,33 @@ async def index(
         today_str = bio_date
     else:
         async def _sync_sheets() -> tuple[bool, list[str]]:
-            _headers_ok, headers_warning = await sheets.ensure_headers(
-                session["sheets_access_token"]
+            sid = os.getenv("SPREADSHEET_ID", "").strip()
+            sheet_name = os.getenv("SHEET_NAME", "Reflections").strip() or "Reflections"
+            cache_key = (sid, sheet_name)
+            now_mono = time.monotonic()
+            headers_cached = bool(
+                sid
+                and cache_key in _VERIFIED_SHEET_HEADERS
+                and (now_mono - _VERIFIED_SHEET_HEADERS[cache_key]) < _VERIFIED_HEADERS_TTL_SECONDS
             )
+
+            headers_warning: Optional[str] = None
+            if not headers_cached:
+                headers_ok, headers_warning = await sheets.ensure_headers(
+                    session["sheets_access_token"],
+                    client=shared_client,
+                )
+                if headers_ok and sid:
+                    if len(_VERIFIED_SHEET_HEADERS) >= 64:
+                        _VERIFIED_SHEET_HEADERS.clear()
+                    _VERIFIED_SHEET_HEADERS[cache_key] = now_mono
+                elif not headers_ok and _is_sheet_network_or_config_error(headers_warning):
+                    return False, [headers_warning] if headers_warning else []
+
             already, check_warning = await sheets.check_already_logged(
                 session["sheets_access_token"],
                 today_str,
+                client=shared_client,
             )
             sheet_warnings_inner: list[str] = []
             for msg in (headers_warning, check_warning):
@@ -455,7 +512,11 @@ async def index(
             return already, sheet_warnings_inner
 
         biometrics, (already_logged, sheet_warnings) = await asyncio.gather(
-            health.fetch_biometrics(session["health_access_token"], target_date=today),
+            health.fetch_biometrics(
+                session["health_access_token"],
+                target_date=today,
+                client=shared_client,
+            ),
             _sync_sheets(),
         )
 
@@ -646,7 +707,7 @@ async def submit(
     respiratory_rate: str = Form(""),
     spo2_pct: str = Form(""),
     steps: str = Form(""),
-    session: dict[str, Any] = Depends(auth.get_valid_session),
+    session: dict[str, Any] = Depends(auth.get_valid_sheets_session),
 ) -> HTMLResponse:
     if not auth.verify_csrf_token(session["email"], csrf_token):
         return HTMLResponse(
@@ -705,7 +766,12 @@ async def submit(
             status_code=422,
         )
 
-    doctor_result = await forms.submit_doctor_form(cleaned)
+    shared_client = http_client.get_shared_client()
+    doctor_result = await forms.submit_doctor_form(
+        cleaned,
+        client=shared_client,
+        timeout=forms.DOCTOR_FORM_TIMEOUT_SECONDS,
+    )
 
     symptom_parts = list(cleaned["symptoms"])
     if cleaned["symptoms_other"]:
@@ -734,11 +800,15 @@ async def submit(
     if session.get("mode") == "bridge" or (
         not session.get("sheets_access_token") and sheets.is_webhook_configured()
     ):
-        sheets_saved, sheets_error = await sheets.append_reflection_via_webhook(row_values)
+        sheets_saved, sheets_error = await sheets.append_reflection_via_webhook(
+            row_values,
+            client=shared_client,
+        )
     else:
         sheets_saved, sheets_error = await sheets.append_reflection(
             session["sheets_access_token"],
             row_values,
+            client=shared_client,
         )
 
     if sheets_saved:
@@ -788,11 +858,12 @@ def _recent_rows_cache_key(session: dict[str, Any], limit: int) -> tuple[Any, ..
     )
 
 
-async def _load_recent_rows(
+async def _load_recent_rows_with_meta(
     session: dict[str, Any],
     limit: int = 60,
     bypass_cache: bool = False,
-) -> tuple[list[list[str]], Optional[str]]:
+    client: Optional[Any] = None,
+) -> tuple[list[list[str]], Optional[str], bool]:
     cache_key = _recent_rows_cache_key(session, limit)
     now = time.monotonic()
     if not bypass_cache:
@@ -800,42 +871,70 @@ async def _load_recent_rows(
         if cached is not None:
             cached_at, cached_rows = cached
             if now - cached_at <= _RECENT_ROWS_CACHE_TTL_SECONDS:
-                return list(cached_rows), None
+                return list(cached_rows), None, False
             _RECENT_ROWS_CACHE.pop(cache_key, None)
 
+    shared_client = client if client is not None else http_client.get_shared_client()
     rows: list[list[str]]
     err: Optional[str]
-    if session.get("mode") == "bridge" or (
-        not session.get("sheets_access_token") and sheets.is_webhook_configured()
-    ):
-        rows, err = await sheets.read_reflections_via_webhook(limit=limit)
+    webhook_failed = False
+
+    if session.get("mode") != "bridge" and session.get("sheets_access_token"):
+        rows, err = await sheets.read_reflections(
+            session["sheets_access_token"],
+            limit=limit,
+            client=shared_client,
+        )
+        if err and sheets.is_webhook_configured():
+            wh_rows, wh_err = await sheets.read_reflections_via_webhook(
+                limit=limit,
+                client=shared_client,
+            )
+            if not wh_err:
+                rows, err = wh_rows, None
+            else:
+                rows, webhook_failed = [], True
     elif sheets.is_webhook_configured():
-        rows, err = await sheets.read_reflections_via_webhook(limit=limit)
-        if err and session.get("sheets_access_token"):
-            rows, err = await sheets.read_reflections(session["sheets_access_token"], limit=limit)
-    elif session.get("sheets_access_token"):
-        rows, err = await sheets.read_reflections(session["sheets_access_token"], limit=limit)
+        rows, err = await sheets.read_reflections_via_webhook(limit=limit, client=shared_client)
+        webhook_failed = bool(err)
     else:
-        return [], "Neither SHEETS_WEBHOOK_URL nor a Google Sheets token is available."
+        return [], "Neither SHEETS_WEBHOOK_URL nor a Google Sheets token is available.", False
 
     if err is None:
         if cache_key not in _RECENT_ROWS_CACHE and len(_RECENT_ROWS_CACHE) >= _RECENT_ROWS_CACHE_MAX_ENTRIES:
             oldest_key = min(_RECENT_ROWS_CACHE, key=lambda k: _RECENT_ROWS_CACHE[k][0])
             _RECENT_ROWS_CACHE.pop(oldest_key, None)
         _RECENT_ROWS_CACHE[cache_key] = (now, rows)
-        return list(rows), None
+        return list(rows), None, False
+
+    return rows, err, webhook_failed
+
+
+async def _load_recent_rows(
+    session: dict[str, Any],
+    limit: int = 60,
+    bypass_cache: bool = False,
+    client: Optional[Any] = None,
+) -> tuple[list[list[str]], Optional[str]]:
+    rows, err, _webhook_failed = await _load_recent_rows_with_meta(
+        session,
+        limit=limit,
+        bypass_cache=bypass_cache,
+        client=client,
+    )
     return rows, err
 
 
 @app.get("/insights", response_class=HTMLResponse)
 async def insights_page(
     request: Request,
-    session: dict[str, Any] = Depends(auth.get_valid_session),
+    session: dict[str, Any] = Depends(auth.get_valid_sheets_session),
 ) -> HTMLResponse:
     today, _tz = health.get_local_date()
     cutoff_30_str = (today - timedelta(days=29)).isoformat()
     today_str = today.isoformat()
-    raw_rows, load_error = await _load_recent_rows(session)
+    shared_client = http_client.get_shared_client()
+    raw_rows, load_error = await _load_recent_rows(session, client=shared_client)
     entries = insights.parse_sheet_rows(raw_rows, min_date=cutoff_30_str, max_date=today_str)
     stats = insights.compute_trend_stats(entries, today=today)
 
@@ -868,7 +967,7 @@ async def insights_generate(
     request: Request,
     csrf_token: str = Form(""),
     save_to_sheet: str = Form(""),
-    session: dict[str, Any] = Depends(auth.get_valid_session),
+    session: dict[str, Any] = Depends(auth.get_valid_sheets_session),
 ) -> HTMLResponse:
     if not auth.verify_csrf_token(session["email"], csrf_token):
         return HTMLResponse(
@@ -879,7 +978,11 @@ async def insights_generate(
     today, _tz = health.get_local_date()
     cutoff_30_str = (today - timedelta(days=29)).isoformat()
     today_str = today.isoformat()
-    raw_rows, load_error = await _load_recent_rows(session)
+    shared_client = http_client.get_shared_client()
+    raw_rows, load_error, webhook_failed = await _load_recent_rows_with_meta(
+        session,
+        client=shared_client,
+    )
     entries = insights.parse_sheet_rows(raw_rows, min_date=cutoff_30_str, max_date=today_str)
     stats = insights.compute_trend_stats(entries, today=today)
 
@@ -892,7 +995,7 @@ async def insights_generate(
 
     if not load_error:
         sys_prompt, usr_prompt = insights.build_insights_prompt(stats, entries)
-        llm_res = await insights.generate_llm_summary(sys_prompt, usr_prompt)
+        llm_res = await insights.generate_llm_summary(sys_prompt, usr_prompt, client=shared_client)
         model_label = f"{llm_res.provider}/{llm_res.model}" if llm_res.model else llm_res.provider
         if llm_res.error:
             llm_error = llm_res.error
@@ -908,14 +1011,38 @@ async def insights_generate(
                     summary_md,
                     json.dumps(stats.to_snapshot_dict(), separators=(",", ":")),
                 ]
-                if sheets.is_webhook_configured():
-                    digest_saved, digest_save_error = await sheets.append_digest_via_webhook(
-                        digest_row
-                    )
-                elif session.get("sheets_access_token"):
+                has_sheets_token = bool(session.get("sheets_access_token"))
+                if session.get("mode") != "bridge" and has_sheets_token:
                     digest_saved, digest_save_error = await sheets.append_digest(
                         session["sheets_access_token"],
                         digest_row,
+                        client=shared_client,
+                    )
+                    if not digest_saved and sheets.is_webhook_configured() and not webhook_failed:
+                        wh_saved, wh_err = await sheets.append_digest_via_webhook(
+                            digest_row,
+                            client=shared_client,
+                        )
+                        if wh_saved:
+                            digest_saved, digest_save_error = wh_saved, wh_err
+                elif sheets.is_webhook_configured() and not webhook_failed:
+                    digest_saved, digest_save_error = await sheets.append_digest_via_webhook(
+                        digest_row,
+                        client=shared_client,
+                    )
+                    if not digest_saved and has_sheets_token:
+                        direct_saved, direct_err = await sheets.append_digest(
+                            session["sheets_access_token"],
+                            digest_row,
+                            client=shared_client,
+                        )
+                        if direct_saved:
+                            digest_saved, digest_save_error = direct_saved, direct_err
+                elif has_sheets_token:
+                    digest_saved, digest_save_error = await sheets.append_digest(
+                        session["sheets_access_token"],
+                        digest_row,
+                        client=shared_client,
                     )
 
     return templates.TemplateResponse(
@@ -988,6 +1115,7 @@ async def weekly_digest(request: Request) -> JSONResponse:
             status_code=500,
         )
 
+    shared_client = http_client.get_shared_client()
     if has_inline_rows:
         raw_rows: list[list[str]] = [
             [str(cell) if cell is not None else "" for cell in row]
@@ -995,7 +1123,10 @@ async def weekly_digest(request: Request) -> JSONResponse:
             if isinstance(row, list)
         ]
     else:
-        raw_rows, read_err = await sheets.read_reflections_via_webhook(limit=60)
+        raw_rows, read_err = await sheets.read_reflections_via_webhook(
+            limit=60,
+            client=shared_client,
+        )
         if read_err:
             return JSONResponse({"ok": False, "error": read_err}, status_code=502)
 
@@ -1005,7 +1136,7 @@ async def weekly_digest(request: Request) -> JSONResponse:
     entries = insights.parse_sheet_rows(raw_rows, min_date=cutoff_30_str, max_date=today_str)
     stats = insights.compute_trend_stats(entries, today=today, include_sparklines=False)
     sys_prompt, usr_prompt = insights.build_insights_prompt(stats, entries)
-    llm_res = await insights.generate_llm_summary(sys_prompt, usr_prompt)
+    llm_res = await insights.generate_llm_summary(sys_prompt, usr_prompt, client=shared_client)
     if llm_res.error:
         return JSONResponse({"ok": False, "error": llm_res.error}, status_code=502)
 
@@ -1052,12 +1183,16 @@ async def weekly_digest(request: Request) -> JSONResponse:
         if not to_email:
             return False, "ALLOWED_EMAIL is not configured."
         return await sheets.send_digest_email_via_webhook(
-            to_email, subject, body_text, body_html
+            to_email,
+            subject,
+            body_text,
+            body_html,
+            client=shared_client,
         )
 
     email_outcome, digest_outcome = await asyncio.gather(
         _send_email(),
-        sheets.append_digest_via_webhook(digest_row),
+        sheets.append_digest_via_webhook(digest_row, client=shared_client),
         return_exceptions=True,
     )
 

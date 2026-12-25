@@ -9,10 +9,13 @@ from urllib.parse import quote
 
 import httpx
 
+from api import http_client
+
 logger = logging.getLogger(__name__)
 
 SHEETS_API_BASE = "https://sheets.googleapis.com/v4/spreadsheets"
 HTTP_TIMEOUT_SECONDS = 15.0
+_UPDATED_ROW1_RE = re.compile(r"![A-Za-z]+1(?::[A-Za-z]+1)?$")
 
 _ROW_COUNT_HINT_TTL_SECONDS = 300.0
 _ROW_COUNT_HINT_MAX_ENTRIES = 64
@@ -89,20 +92,25 @@ async def ensure_headers(
     range_ref = _format_range(name, "A1:W1")
     values_url = f"{SHEETS_API_BASE}/{sid}/values/{range_ref}"
 
-    async def _put_headers(http_client: httpx.AsyncClient) -> tuple[bool, str | None]:
-        resp = await http_client.put(
+    async def _put_headers(http_client_inst: httpx.AsyncClient) -> tuple[bool, str | None]:
+        resp = await http_client_inst.put(
             values_url,
             headers=headers,
             params={"valueInputOption": "USER_ENTERED"},
             json={"values": [SHEET_HEADERS]},
+            timeout=HTTP_TIMEOUT_SECONDS,
         )
         if 200 <= resp.status_code < 300:
             return True, None
         logger.warning("Sheets header PUT returned status %s: %s", resp.status_code, resp.text[:2000])
         return False, _extract_error_message(resp)
 
-    async def _run(http_client: httpx.AsyncClient) -> tuple[bool, str | None]:
-        resp = await http_client.get(values_url, headers={"Authorization": headers["Authorization"]})
+    async def _run(http_client_inst: httpx.AsyncClient) -> tuple[bool, str | None]:
+        resp = await http_client_inst.get(
+            values_url,
+            headers={"Authorization": headers["Authorization"]},
+            timeout=HTTP_TIMEOUT_SECONDS,
+        )
         if resp.status_code != 200:
             logger.warning("Sheets header GET returned status %s: %s", resp.status_code, resp.text[:2000])
             return False, _extract_error_message(resp)
@@ -125,14 +133,15 @@ async def ensure_headers(
             or all(str(c).strip() == "" for c in first_row)
             or str(first_row[0]).strip().lower() == "date"
         ):
-            return await _put_headers(http_client)
+            return await _put_headers(http_client_inst)
 
         # Case D: Row 1 has data; insert a blank row above it first
         meta_url = f"{SHEETS_API_BASE}/{sid}"
-        meta_resp = await http_client.get(
+        meta_resp = await http_client_inst.get(
             meta_url,
             headers={"Authorization": headers["Authorization"]},
             params={"fields": "sheets(properties(sheetId,title))"},
+            timeout=HTTP_TIMEOUT_SECONDS,
         )
         if meta_resp.status_code != 200:
             logger.warning(
@@ -173,7 +182,12 @@ async def ensure_headers(
                 }
             ]
         }
-        batch_resp = await http_client.post(batch_url, headers=headers, json=batch_body)
+        batch_resp = await http_client_inst.post(
+            batch_url,
+            headers=headers,
+            json=batch_body,
+            timeout=HTTP_TIMEOUT_SECONDS,
+        )
         if not (200 <= batch_resp.status_code < 300):
             logger.warning(
                 "Sheets batchUpdate returned status %s: %s",
@@ -182,13 +196,11 @@ async def ensure_headers(
             )
             return False, _extract_error_message(batch_resp)
 
-        return await _put_headers(http_client)
+        return await _put_headers(http_client_inst)
 
+    http_cli = client if client is not None else http_client.get_shared_client()
     try:
-        if client is not None:
-            return await _run(client)
-        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as owned_client:
-            return await _run(owned_client)
+        return await _run(http_cli)
     except httpx.HTTPError as exc:
         logger.warning("Sheets ensure_headers failed: %s", exc)
         return False, f"Network error updating Google Sheets headers: {exc}"
@@ -280,14 +292,15 @@ async def check_already_logged(
     headers = {"Authorization": f"Bearer {access_token}"}
     target = today_str.strip()
 
-    async def _run(http_client: httpx.AsyncClient) -> tuple[bool, str | None]:
+    async def _run(http_cli: httpx.AsyncClient) -> tuple[bool, str | None]:
         hint = _get_row_count_hint(sid, name)
         if hint is not None and hint > _CHECK_TAIL_MIN_ROWS and _ISO_DATE_RE.match(target):
             tail_start = max(2, hint - _CHECK_TAIL_WINDOW)
             tail_ref = _format_range(name, f"A{tail_start}:A")
-            tail_resp = await http_client.get(
+            tail_resp = await http_cli.get(
                 f"{SHEETS_API_BASE}/{sid}/values/{tail_ref}",
                 headers=headers,
+                timeout=HTTP_TIMEOUT_SECONDS,
             )
             if tail_resp.status_code == 200:
                 try:
@@ -320,7 +333,7 @@ async def check_already_logged(
 
         range_ref = _format_range(name, "A:A")
         url = f"{SHEETS_API_BASE}/{sid}/values/{range_ref}"
-        resp = await http_client.get(url, headers=headers)
+        resp = await http_cli.get(url, headers=headers, timeout=HTTP_TIMEOUT_SECONDS)
         if resp.status_code != 200:
             logger.warning("Sheets GET returned status %s: %s", resp.status_code, resp.text[:2000])
             return False, f"Could not check Google Sheets (HTTP {resp.status_code})."
@@ -338,11 +351,9 @@ async def check_already_logged(
             _record_row_count_hint(sid, name, len(values))
         return _scan_column_for_target(values, target), None
 
+    http_cli = client if client is not None else http_client.get_shared_client()
     try:
-        if client is not None:
-            return await _run(client)
-        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as owned_client:
-            return await _run(owned_client)
+        return await _run(http_cli)
     except httpx.HTTPError as exc:
         logger.warning("Sheets duplicate check failed: %s", exc)
         return False, "Could not verify whether today is already logged in Google Sheets."
@@ -371,12 +382,15 @@ async def append_reflection(
     }
     body = {"values": [row_values]}
 
+    http_cli = client if client is not None else http_client.get_shared_client()
     try:
-        if client is not None:
-            resp = await client.post(url, headers=headers, params=params, json=body)
-        else:
-            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as owned_client:
-                resp = await owned_client.post(url, headers=headers, params=params, json=body)
+        resp = await http_cli.post(
+            url,
+            headers=headers,
+            params=params,
+            json=body,
+            timeout=HTTP_TIMEOUT_SECONDS,
+        )
     except httpx.HTTPError as exc:
         logger.warning("Sheets append failed: %s", exc)
         return False, f"Network error saving to Google Sheets: {exc}"
@@ -409,15 +423,14 @@ async def _post_webhook(
     if not url:
         return None, "SHEETS_WEBHOOK_URL is not configured."
 
+    http_cli = client if client is not None else http_client.get_shared_client()
     try:
-        if client is not None:
-            resp = await client.post(url, json=payload, follow_redirects=True)
-        else:
-            async with httpx.AsyncClient(
-                timeout=HTTP_TIMEOUT_SECONDS,
-                follow_redirects=True,
-            ) as owned_client:
-                resp = await owned_client.post(url, json=payload)
+        resp = await http_cli.post(
+            url,
+            json=payload,
+            follow_redirects=True,
+            timeout=HTTP_TIMEOUT_SECONDS,
+        )
     except httpx.HTTPError as exc:
         logger.warning("Sheets webhook request failed: %s", exc)
         return None, f"Network error calling Sheets webhook: {exc}"
@@ -516,10 +529,10 @@ async def read_reflections(
 
     headers = {"Authorization": f"Bearer {access_token}"}
 
-    async def _fetch_full(http_client: httpx.AsyncClient) -> tuple[list[list[str]], str | None]:
+    async def _fetch_full(http_cli: httpx.AsyncClient) -> tuple[list[list[str]], str | None]:
         range_ref = _format_range(name, "A:W")
         url = f"{SHEETS_API_BASE}/{sid}/values/{range_ref}"
-        resp = await http_client.get(url, headers=headers)
+        resp = await http_cli.get(url, headers=headers, timeout=HTTP_TIMEOUT_SECONDS)
         if resp.status_code != 200:
             logger.warning("Sheets read returned status %s: %s", resp.status_code, resp.text[:2000])
             return [], _extract_error_message(resp)
@@ -534,11 +547,12 @@ async def read_reflections(
         _record_row_count_hint(sid, name, len(values))
         return _slice_and_stringify_rows(values[0], values[1:], limit), None
 
-    async def _fetch_grid_row_count(http_client: httpx.AsyncClient) -> int | None:
-        meta_resp = await http_client.get(
+    async def _fetch_grid_row_count(http_cli: httpx.AsyncClient) -> int | None:
+        meta_resp = await http_cli.get(
             f"{SHEETS_API_BASE}/{sid}",
             headers=headers,
             params={"fields": "sheets(properties(title,gridProperties.rowCount))"},
+            timeout=HTTP_TIMEOUT_SECONDS,
         )
         if meta_resp.status_code != 200:
             return None
@@ -556,18 +570,19 @@ async def read_reflections(
         return None
 
     async def _fetch_bounded_tail(
-        http_client: httpx.AsyncClient,
+        http_cli: httpx.AsyncClient,
         est_rows: int,
     ) -> tuple[list[list[str]] | None, str | None]:
         fetch_window = limit + _READ_TAIL_BUFFER
         start = max(2, est_rows - fetch_window + 1)
-        batch_resp = await http_client.get(
+        batch_resp = await http_cli.get(
             f"{SHEETS_API_BASE}/{sid}/values:batchGet",
             headers=headers,
             params=[
                 ("ranges", _format_a1_range(name, "A1:W1")),
                 ("ranges", _format_a1_range(name, f"A{start}:W")),
             ],
+            timeout=HTTP_TIMEOUT_SECONDS,
         )
         if batch_resp.status_code in {400, 404}:
             _clear_row_count_hint(sid, name)
@@ -604,9 +619,10 @@ async def read_reflections(
             prefix_start = max(2, actual_end - fetch_window + 1)
             prefix_end = start - 1
             prefix_ref = _format_range(name, f"A{prefix_start}:W{prefix_end}")
-            prefix_resp = await http_client.get(
+            prefix_resp = await http_cli.get(
                 f"{SHEETS_API_BASE}/{sid}/values/{prefix_ref}",
                 headers=headers,
+                timeout=HTTP_TIMEOUT_SECONDS,
             )
             if prefix_resp.status_code == 200:
                 try:
@@ -621,9 +637,10 @@ async def read_reflections(
         # Tail landed in trailing blank rows (e.g., default 1000-row grid or pre-allocated rows).
         # Probe column A (1 column instead of 23) to locate the actual last populated row.
         col_a_ref = _format_range(name, "A:A")
-        col_a_resp = await http_client.get(
+        col_a_resp = await http_cli.get(
             f"{SHEETS_API_BASE}/{sid}/values/{col_a_ref}",
             headers=headers,
+            timeout=HTTP_TIMEOUT_SECONDS,
         )
         if col_a_resp.status_code != 200:
             return None, None
@@ -640,9 +657,10 @@ async def read_reflections(
         _record_row_count_hint(sid, name, actual_end)
         tail2_start = max(2, actual_end - fetch_window + 1)
         tail2_ref = _format_range(name, f"A{tail2_start}:W{actual_end}")
-        tail2_resp = await http_client.get(
+        tail2_resp = await http_cli.get(
             f"{SHEETS_API_BASE}/{sid}/values/{tail2_ref}",
             headers=headers,
+            timeout=HTTP_TIMEOUT_SECONDS,
         )
         if tail2_resp.status_code != 200:
             return None, None
@@ -652,32 +670,30 @@ async def read_reflections(
             return [], "Invalid response while reading Google Sheets."
         return _slice_and_stringify_rows(header_raw, tail2_rows, limit), None
 
-    async def _run(http_client: httpx.AsyncClient) -> tuple[list[list[str]], str | None]:
+    async def _run(http_cli: httpx.AsyncClient) -> tuple[list[list[str]], str | None]:
         if limit <= 0:
-            return await _fetch_full(http_client)
+            return await _fetch_full(http_cli)
 
         threshold = max(limit + 20, _BOUNDED_READ_MIN_ROWS)
         hint = _get_row_count_hint(sid, name)
         if hint is not None:
             if hint > threshold:
-                bounded_rows, bounded_err = await _fetch_bounded_tail(http_client, hint)
+                bounded_rows, bounded_err = await _fetch_bounded_tail(http_cli, hint)
                 if bounded_rows is not None or bounded_err is not None:
                     return bounded_rows or [], bounded_err
-            return await _fetch_full(http_client)
+            return await _fetch_full(http_cli)
 
-        grid_rows = await _fetch_grid_row_count(http_client)
+        grid_rows = await _fetch_grid_row_count(http_cli)
         if grid_rows is not None and grid_rows > threshold:
-            bounded_rows, bounded_err = await _fetch_bounded_tail(http_client, grid_rows)
+            bounded_rows, bounded_err = await _fetch_bounded_tail(http_cli, grid_rows)
             if bounded_rows is not None or bounded_err is not None:
                 return bounded_rows or [], bounded_err
 
-        return await _fetch_full(http_client)
+        return await _fetch_full(http_cli)
 
+    http_cli = client if client is not None else http_client.get_shared_client()
     try:
-        if client is not None:
-            return await _run(client)
-        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as owned_client:
-            return await _run(owned_client)
+        return await _run(http_cli)
     except httpx.HTTPError as exc:
         logger.warning("Sheets read failed: %s", exc)
         return [], f"Network error reading Google Sheets: {exc}"
@@ -792,57 +808,106 @@ async def append_digest(
         "Content-Type": "application/json",
     }
 
-    async def _run(http_client: httpx.AsyncClient) -> tuple[bool, str | None]:
-        # Create tab if missing
-        meta = await http_client.get(
+    async def _insert_digest_header_above_row1(http_cli: httpx.AsyncClient) -> None:
+        meta = await http_cli.get(
             f"{SHEETS_API_BASE}/{sid}",
             headers={"Authorization": headers["Authorization"]},
             params={"fields": "sheets(properties(sheetId,title))"},
+            timeout=HTTP_TIMEOUT_SECONDS,
         )
-        if meta.status_code == 200:
-            titles = {
-                (s.get("properties") or {}).get("title")
-                for s in (meta.json().get("sheets") or [])
-            }
-            if tab_name not in titles:
-                await http_client.post(
-                    f"{SHEETS_API_BASE}/{sid}:batchUpdate",
-                    headers=headers,
-                    json={"requests": [{"addSheet": {"properties": {"title": tab_name}}}]},
-                )
-
-        # Ensure header row on Digests tab
-        hdr_range = _format_range(tab_name, "A1:F1")
-        hdr_get = await http_client.get(
-            f"{SHEETS_API_BASE}/{sid}/values/{hdr_range}",
-            headers={"Authorization": headers["Authorization"]},
-        )
-        if hdr_get.status_code == 200:
-            vals = hdr_get.json().get("values") or []
-            if not vals or [str(c).strip() for c in vals[0]] != DIGEST_HEADERS:
-                await http_client.put(
-                    f"{SHEETS_API_BASE}/{sid}/values/{hdr_range}",
-                    headers=headers,
-                    params={"valueInputOption": "USER_ENTERED"},
-                    json={"values": [DIGEST_HEADERS]},
-                )
-
-        append_range = _format_range(tab_name, "A:F")
-        resp = await http_client.post(
-            f"{SHEETS_API_BASE}/{sid}/values/{append_range}:append",
+        if meta.status_code != 200:
+            return
+        try:
+            sheets_list = meta.json().get("sheets") or []
+        except ValueError:
+            return
+        sheet_id: int | None = None
+        for entry in sheets_list:
+            props = entry.get("properties") or {}
+            if props.get("title") == tab_name and props.get("sheetId") is not None:
+                sheet_id = props["sheetId"]
+                break
+        if sheet_id is None:
+            return
+        batch_resp = await http_cli.post(
+            f"{SHEETS_API_BASE}/{sid}:batchUpdate",
             headers=headers,
-            params={"valueInputOption": "USER_ENTERED", "insertDataOption": "INSERT_ROWS"},
+            json={
+                "requests": [
+                    {
+                        "insertDimension": {
+                            "range": {
+                                "sheetId": sheet_id,
+                                "dimension": "ROWS",
+                                "startIndex": 0,
+                                "endIndex": 1,
+                            },
+                            "inheritFromBefore": False,
+                        }
+                    }
+                ]
+            },
+            timeout=HTTP_TIMEOUT_SECONDS,
+        )
+        if not (200 <= batch_resp.status_code < 300):
+            return
+        hdr_range = _format_range(tab_name, "A1:F1")
+        await http_cli.put(
+            f"{SHEETS_API_BASE}/{sid}/values/{hdr_range}",
+            headers=headers,
+            params={"valueInputOption": "USER_ENTERED"},
+            json={"values": [DIGEST_HEADERS]},
+            timeout=HTTP_TIMEOUT_SECONDS,
+        )
+
+    async def _run(http_cli: httpx.AsyncClient) -> tuple[bool, str | None]:
+        append_range = _format_range(tab_name, "A:F")
+        append_url = f"{SHEETS_API_BASE}/{sid}/values/{append_range}:append"
+        append_params = {"valueInputOption": "USER_ENTERED", "insertDataOption": "INSERT_ROWS"}
+
+        # Optimistic 1-RTT append (common case: Digests tab + headers already exist)
+        resp = await http_cli.post(
+            append_url,
+            headers=headers,
+            params=append_params,
             json={"values": [row_values]},
+            timeout=HTTP_TIMEOUT_SECONDS,
         )
         if 200 <= resp.status_code < 300:
+            try:
+                updated_range = str((resp.json().get("updates") or {}).get("updatedRange") or "")
+            except ValueError:
+                updated_range = ""
+            if updated_range and _UPDATED_ROW1_RE.search(updated_range):
+                # Tab existed but was empty so row landed on row 1: safely insert header row above it
+                await _insert_digest_header_above_row1(http_cli)
             return True, None
+
+        # HTTP 400 usually indicates missing Digests tab; create it and write headers + row
+        if resp.status_code == 400:
+            add_resp = await http_cli.post(
+                f"{SHEETS_API_BASE}/{sid}:batchUpdate",
+                headers=headers,
+                json={"requests": [{"addSheet": {"properties": {"title": tab_name}}}]},
+                timeout=HTTP_TIMEOUT_SECONDS,
+            )
+            if 200 <= add_resp.status_code < 300:
+                retry_resp = await http_cli.post(
+                    append_url,
+                    headers=headers,
+                    params=append_params,
+                    json={"values": [DIGEST_HEADERS, row_values]},
+                    timeout=HTTP_TIMEOUT_SECONDS,
+                )
+                if 200 <= retry_resp.status_code < 300:
+                    return True, None
+                return False, _extract_error_message(retry_resp)
+
         return False, _extract_error_message(resp)
 
+    http_cli = client if client is not None else http_client.get_shared_client()
     try:
-        if client is not None:
-            return await _run(client)
-        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as owned_client:
-            return await _run(owned_client)
+        return await _run(http_cli)
     except httpx.HTTPError as exc:
         logger.warning("Digest append failed: %s", exc)
         return False, f"Network error saving digest to Google Sheets: {exc}"

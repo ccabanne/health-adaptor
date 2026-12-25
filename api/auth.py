@@ -1,17 +1,21 @@
 from __future__ import annotations
 
+import asyncio
+import base64
 import hashlib
 import hmac
 import json
 import logging
 import os
 import time
-from typing import Any
+from typing import Any, Optional
 from urllib.parse import urlencode, urlparse
 
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import Request, Response
+
+from api import http_client
 
 logger = logging.getLogger(__name__)
 
@@ -227,6 +231,51 @@ def build_google_auth_url(
     return f"{GOOGLE_AUTH_URL}?{urlencode(params)}"
 
 
+def extract_email_from_id_token(
+    id_token: str | None,
+    expected_client_id: str | None = None,
+) -> str | None:
+    """Extract verified email from a Google OIDC id_token received over direct TLS."""
+    if not id_token or not isinstance(id_token, str):
+        return None
+    parts = id_token.split(".")
+    if len(parts) != 3:
+        return None
+    payload_b64 = parts[1]
+    padding = "=" * (-len(payload_b64) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(payload_b64 + padding)
+        claims = json.loads(raw.decode("utf-8"))
+    except (ValueError, TypeError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(claims, dict):
+        return None
+
+    cid = (
+        expected_client_id
+        if expected_client_id is not None
+        else os.getenv("GOOGLE_CLIENT_ID", "")
+    )
+    aud = claims.get("aud")
+    if cid and aud is not None:
+        if isinstance(aud, list):
+            if cid not in aud:
+                return None
+        elif str(aud) != cid:
+            return None
+
+    email_verified = claims.get("email_verified")
+    if email_verified is False or (
+        isinstance(email_verified, str) and email_verified.strip().lower() == "false"
+    ):
+        return None
+
+    email = claims.get("email")
+    if not isinstance(email, str) or not email.strip():
+        return None
+    return email.strip()
+
+
 async def exchange_code_for_tokens(
     code: str,
     client: httpx.AsyncClient | None = None,
@@ -238,11 +287,8 @@ async def exchange_code_for_tokens(
         "redirect_uri": os.getenv("OAUTH_REDIRECT_URI", ""),
         "grant_type": "authorization_code",
     }
-    if client is not None:
-        resp = await client.post(GOOGLE_TOKEN_URL, data=data)
-    else:
-        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as owned_client:
-            resp = await owned_client.post(GOOGLE_TOKEN_URL, data=data)
+    http_cli = client if client is not None else http_client.get_shared_client()
+    resp = await http_cli.post(GOOGLE_TOKEN_URL, data=data, timeout=HTTP_TIMEOUT_SECONDS)
     resp.raise_for_status()
     return resp.json()
 
@@ -252,11 +298,8 @@ async def fetch_userinfo(
     client: httpx.AsyncClient | None = None,
 ) -> dict[str, Any]:
     headers = {"Authorization": f"Bearer {access_token}"}
-    if client is not None:
-        resp = await client.get(GOOGLE_USERINFO_URL, headers=headers)
-    else:
-        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as owned_client:
-            resp = await owned_client.get(GOOGLE_USERINFO_URL, headers=headers)
+    http_cli = client if client is not None else http_client.get_shared_client()
+    resp = await http_cli.get(GOOGLE_USERINFO_URL, headers=headers, timeout=HTTP_TIMEOUT_SECONDS)
     resp.raise_for_status()
     return resp.json()
 
@@ -273,12 +316,9 @@ async def refresh_access_token(
         "client_secret": os.getenv("GOOGLE_CLIENT_SECRET", ""),
         "grant_type": "refresh_token",
     }
+    http_cli = client if client is not None else http_client.get_shared_client()
     try:
-        if client is not None:
-            resp = await client.post(GOOGLE_TOKEN_URL, data=data)
-        else:
-            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as owned_client:
-                resp = await owned_client.post(GOOGLE_TOKEN_URL, data=data)
+        resp = await http_cli.post(GOOGLE_TOKEN_URL, data=data, timeout=HTTP_TIMEOUT_SECONDS)
     except httpx.HTTPError as exc:
         logger.warning("Token refresh request failed: %s", exc)
         return None
@@ -295,7 +335,13 @@ async def refresh_access_token(
     return payload
 
 
-async def get_valid_session(request: Request) -> dict[str, Any]:
+async def validate_session(
+    request: Request,
+    *,
+    require_health: bool = True,
+    require_sheets: bool = True,
+    client: Optional[httpx.AsyncClient] = None,
+) -> dict[str, Any]:
     raw_cookie = request.cookies.get(COOKIE_NAME)
     if not raw_cookie:
         raise AuthRedirectError(clear_cookie=False)
@@ -336,34 +382,56 @@ async def get_valid_session(request: Request) -> dict[str, Any]:
         raise AuthRedirectError(clear_cookie=True)
 
     now = time.time()
+    need_health_refresh = require_health and (now >= health_expires_at - REFRESH_BUFFER_SECONDS)
+    need_sheets_refresh = require_sheets and (now >= sheets_expires_at - REFRESH_BUFFER_SECONDS)
+
+    if not need_health_refresh and not need_sheets_refresh:
+        return session
+
+    health_refresh = session.get("health_refresh_token") if need_health_refresh else None
+    sheets_refresh = session.get("sheets_refresh_token") if need_sheets_refresh else None
+
+    if need_health_refresh and not health_refresh:
+        raise AuthRedirectError(clear_cookie=True)
+    if need_sheets_refresh and not sheets_refresh:
+        raise AuthRedirectError(clear_cookie=True)
+
+    shared_client = client if client is not None else http_client.get_shared_client()
+    health_refreshed: dict[str, Any] | None = None
+    sheets_refreshed: dict[str, Any] | None = None
+
+    if need_health_refresh and need_sheets_refresh:
+        health_refreshed, sheets_refreshed = await asyncio.gather(
+            refresh_access_token(health_refresh, client=shared_client),
+            refresh_access_token(sheets_refresh, client=shared_client),
+        )
+    elif need_health_refresh:
+        health_refreshed = await refresh_access_token(health_refresh, client=shared_client)
+    elif need_sheets_refresh:
+        sheets_refreshed = await refresh_access_token(sheets_refresh, client=shared_client)
+
     updated_session = dict(session)
-    was_refreshed = False
-
-    if now >= health_expires_at - REFRESH_BUFFER_SECONDS:
-        health_refresh = session.get("health_refresh_token")
-        if not health_refresh:
+    if need_health_refresh:
+        if not health_refreshed:
             raise AuthRedirectError(clear_cookie=True)
-        refreshed = await refresh_access_token(health_refresh)
-        if not refreshed:
-            raise AuthRedirectError(clear_cookie=True)
-        updated_session["health_access_token"] = refreshed["access_token"]
-        updated_session["health_refresh_token"] = refreshed.get("refresh_token", health_refresh)
-        updated_session["health_expires_at"] = int(now + int(refreshed.get("expires_in", 3600)))
-        was_refreshed = True
+        updated_session["health_access_token"] = health_refreshed["access_token"]
+        updated_session["health_refresh_token"] = health_refreshed.get("refresh_token", health_refresh)
+        updated_session["health_expires_at"] = int(now + int(health_refreshed.get("expires_in", 3600)))
 
-    if now >= sheets_expires_at - REFRESH_BUFFER_SECONDS:
-        sheets_refresh = session.get("sheets_refresh_token")
-        if not sheets_refresh:
+    if need_sheets_refresh:
+        if not sheets_refreshed:
             raise AuthRedirectError(clear_cookie=True)
-        refreshed = await refresh_access_token(sheets_refresh)
-        if not refreshed:
-            raise AuthRedirectError(clear_cookie=True)
-        updated_session["sheets_access_token"] = refreshed["access_token"]
-        updated_session["sheets_refresh_token"] = refreshed.get("refresh_token", sheets_refresh)
-        updated_session["sheets_expires_at"] = int(now + int(refreshed.get("expires_in", 3600)))
-        was_refreshed = True
+        updated_session["sheets_access_token"] = sheets_refreshed["access_token"]
+        updated_session["sheets_refresh_token"] = sheets_refreshed.get("refresh_token", sheets_refresh)
+        updated_session["sheets_expires_at"] = int(now + int(sheets_refreshed.get("expires_in", 3600)))
 
-    if was_refreshed:
-        request.state.refreshed_session = updated_session
-
+    request.state.refreshed_session = updated_session
     return updated_session
+
+
+async def get_valid_session(request: Request) -> dict[str, Any]:
+    return await validate_session(request, require_health=True, require_sheets=True)
+
+
+async def get_valid_sheets_session(request: Request) -> dict[str, Any]:
+    return await validate_session(request, require_health=False, require_sheets=True)

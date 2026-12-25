@@ -1,19 +1,24 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 from urllib.parse import urlencode
 
 import httpx
 
+from api import http_client
+
 logger = logging.getLogger(__name__)
 
 GOOGLE_FORMS_BASE = "https://docs.google.com/forms/d/e"
 HTTP_TIMEOUT_SECONDS = 15.0
+DOCTOR_FORM_TIMEOUT_SECONDS = 4.0
 
 _TIME_SUFFIX_RE = re.compile(r"^(entry\.\d+)_(hour|minute)$")
 _DATE_SUFFIX_RE = re.compile(r"^(entry\.\d+)_(year|month|day)$")
@@ -28,19 +33,24 @@ class DoctorFormResult:
     error: str | None = None
 
 
-def parse_field_map(raw_json: str | None = None) -> dict[str, str]:
-    raw = raw_json if raw_json is not None else os.getenv("DOCTOR_FORM_FIELD_MAP", "")
-    if not raw or not raw.strip():
-        return {}
+@lru_cache(maxsize=8)
+def _parse_field_map_cached(raw: str) -> tuple[tuple[str, str], ...]:
     try:
         parsed = json.loads(raw)
     except json.JSONDecodeError as exc:
         logger.warning("Invalid DOCTOR_FORM_FIELD_MAP JSON: %s", exc)
-        return {}
+        return ()
     if not isinstance(parsed, dict):
         logger.warning("DOCTOR_FORM_FIELD_MAP must be a JSON object")
+        return ()
+    return tuple((str(k), str(v)) for k, v in parsed.items() if k and v)
+
+
+def parse_field_map(raw_json: str | None = None) -> dict[str, str]:
+    raw = raw_json if raw_json is not None else os.getenv("DOCTOR_FORM_FIELD_MAP", "")
+    if not raw or not raw.strip():
         return {}
-    return {str(k): str(v) for k, v in parsed.items() if k and v}
+    return dict(_parse_field_map_cached(raw))
 
 
 def _split_time(value: Any) -> tuple[str | None, str | None]:
@@ -181,6 +191,7 @@ async def submit_doctor_form(
     mode: str | None = None,
     field_map: dict[str, str] | None = None,
     client: httpx.AsyncClient | None = None,
+    timeout: float | None = None,
 ) -> DoctorFormResult:
     fid = (form_id if form_id is not None else os.getenv("DOCTOR_FORM_ID", "")).strip()
     submit_mode = (
@@ -199,43 +210,38 @@ async def submit_doctor_form(
 
     mapping = field_map if field_map is not None else parse_field_map()
     items = build_form_items(submission, mapping)
-    prefill_url = build_prefill_url(fid, items)
 
     if submit_mode == "prefill_link":
         return DoctorFormResult(
             mode="prefill_link",
             submitted=False,
-            prefill_url=prefill_url,
+            prefill_url=build_prefill_url(fid, items),
         )
 
+    effective_timeout = DOCTOR_FORM_TIMEOUT_SECONDS if timeout is None else timeout
     response_url = f"{GOOGLE_FORMS_BASE}/{fid}/formResponse"
     encoded_body = urlencode(items).encode("utf-8")
     headers = {"Content-Type": "application/x-www-form-urlencoded"}
+    http_cli = client if client is not None else http_client.get_shared_client()
     try:
-        if client is not None:
-            resp = await client.post(
+        resp = await asyncio.wait_for(
+            http_cli.post(
                 response_url,
                 content=encoded_body,
                 headers=headers,
                 follow_redirects=False,
-            )
-        else:
-            async with httpx.AsyncClient(
-                timeout=HTTP_TIMEOUT_SECONDS,
-                follow_redirects=False,
-            ) as owned_client:
-                resp = await owned_client.post(
-                    response_url,
-                    content=encoded_body,
-                    headers=headers,
-                )
-    except httpx.HTTPError as exc:
-        logger.warning("Doctor form POST failed: %s", exc)
+                timeout=effective_timeout,
+            ),
+            timeout=effective_timeout,
+        )
+    except (httpx.HTTPError, asyncio.TimeoutError) as exc:
+        detail = str(exc) or f"timed out after {effective_timeout:.1f}s"
+        logger.warning("Doctor form POST failed: %s", detail)
         return DoctorFormResult(
             mode="direct_post",
             submitted=False,
-            prefill_url=prefill_url,
-            error=f"Network error submitting to doctor's form: {exc}",
+            prefill_url=build_prefill_url(fid, items),
+            error=f"Network error submitting to doctor's form: {detail}",
         )
 
     if resp.status_code == 200:
@@ -246,6 +252,7 @@ async def submit_doctor_form(
             status_code=200,
         )
 
+    prefill_url = build_prefill_url(fid, items)
     if resp.status_code in {301, 302, 303, 307, 308}:
         location = resp.headers.get("location", "")
         logger.warning(

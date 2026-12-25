@@ -179,3 +179,126 @@ def test_fetch_biometrics_graceful_fallback_on_missing_and_error():
     assert result.hrv_autofilled is False
     # Only the core Sleep + HRV warnings should appear (extra metrics fail silently)
     assert len(result.warnings) == 2
+
+
+def test_fetch_biometrics_optional_metric_timeout_does_not_stall_or_add_warnings(monkeypatch):
+    import time
+
+    monkeypatch.setattr(health, "OPTIONAL_METRIC_TIMEOUT_SECONDS", 0.05)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if "sleep/dataPoints" in request.url.path:
+            return httpx.Response(
+                200,
+                json={
+                    "dataPoints": [
+                        {
+                            "sleep": {
+                                "interval": {
+                                    "startTime": "2026-12-24T07:15:00Z",
+                                    "endTime": "2026-12-24T15:00:00Z",
+                                },
+                                "summary": {"minutesAsleep": "455"},
+                                "metadata": {"mainSleep": True},
+                            }
+                        }
+                    ]
+                },
+            )
+        if "daily-heart-rate-variability" in request.url.path:
+            return httpx.Response(
+                200,
+                json={
+                    "dataPoints": [
+                        {
+                            "dailyHeartRateVariability": {
+                                "averageHeartRateVariabilityMilliseconds": 46.0
+                            }
+                        }
+                    ]
+                },
+            )
+        if "daily-resting-heart-rate" in request.url.path:
+            await asyncio.sleep(1.0)
+            return httpx.Response(200, json={"dataPoints": []})
+        return httpx.Response(200, json={"dataPoints": [], "rollupDataPoints": []})
+
+    transport = httpx.MockTransport(handler)
+
+    async def _run():
+        async with httpx.AsyncClient(transport=transport) as client:
+            return await health.fetch_biometrics(
+                access_token="tok",
+                tz_name="America/Los_Angeles",
+                target_date=date(2026, 12, 24),
+                client=client,
+            )
+
+    t0 = time.monotonic()
+    result = asyncio.run(_run())
+    elapsed = time.monotonic() - t0
+
+    assert elapsed < 0.5
+    assert result.sleep_autofilled is True
+    assert result.hrv_autofilled is True
+    assert result.resting_hr_bpm is None
+    assert result.warnings == []
+
+
+def test_fetch_sleep_filters_irrelevant_stage_types_before_timestamp_parsing(monkeypatch):
+    parse_calls = 0
+    orig_parse = health._parse_iso_sort_key
+
+    def counting_parse(iso_str: str):
+        nonlocal parse_calls
+        parse_calls += 1
+        return orig_parse(iso_str)
+
+    monkeypatch.setattr(health, "_parse_iso_sort_key", counting_parse)
+
+    stages = [
+        {"startTime": "2026-12-24T08:00:00Z", "endTime": "2026-12-24T08:30:00Z", "type": "DEEP"},
+        {"startTime": "2026-12-24T09:00:00Z", "endTime": "2026-12-24T09:45:00Z", "type": "REM"},
+        {"startTime": "2026-12-24T10:00:00Z", "endTime": "2026-12-24T10:10:00Z", "type": "AWAKE"},
+    ] + [
+        {"startTime": "2026-12-24T11:00:00Z", "endTime": "2026-12-24T11:05:00Z", "type": "LIGHT"}
+        for _ in range(500)
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "dataPoints": [
+                    {
+                        "sleep": {
+                            "interval": {
+                                "startTime": "2026-12-24T07:15:00Z",
+                                "endTime": "2026-12-24T15:00:00Z",
+                            },
+                            "summary": {
+                                "minutesAsleep": "450",
+                                "minutesInSleepPeriod": "460",
+                                "minutesAwake": "10",
+                            },
+                            "stages": stages,
+                            "metadata": {"mainSleep": True},
+                        }
+                    }
+                ]
+            },
+        )
+
+    async def _run():
+        tz = health.get_local_date("UTC")[1]
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await health.fetch_sleep("tok", date(2026, 12, 24), tz, client)
+
+    data, err = asyncio.run(_run())
+    assert err is None
+    assert data is not None
+    assert data["sleep_deep_min"] == 30
+    assert data["sleep_rem_min"] == 45
+    assert data["sleep_awake_min"] == 10
+    # Only DEEP + REM timestamps parsed (2 stages * 2 endpoints = 4); 500 LIGHT + 1 AWAKE skipped!
+    assert parse_calls == 4
