@@ -257,3 +257,99 @@ async def append_reflection(
 
     logger.warning("Sheets append returned status %s: %s", resp.status_code, resp.text[:2000])
     return False, f"Google Sheets returned HTTP {resp.status_code}."
+
+
+def is_webhook_configured(webhook_url: str | None = None) -> bool:
+    url = webhook_url if webhook_url is not None else os.getenv("SHEETS_WEBHOOK_URL", "")
+    return bool(url.strip())
+
+
+async def _post_webhook(
+    payload: dict[str, Any],
+    webhook_url: str | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    url = (webhook_url if webhook_url is not None else os.getenv("SHEETS_WEBHOOK_URL", "")).strip()
+    if not url:
+        return None, "SHEETS_WEBHOOK_URL is not configured."
+
+    try:
+        if client is not None:
+            resp = await client.post(url, json=payload, follow_redirects=True)
+        else:
+            async with httpx.AsyncClient(
+                timeout=HTTP_TIMEOUT_SECONDS,
+                follow_redirects=True,
+            ) as owned_client:
+                resp = await owned_client.post(url, json=payload)
+    except httpx.HTTPError as exc:
+        logger.warning("Sheets webhook request failed: %s", exc)
+        return None, f"Network error calling Sheets webhook: {exc}"
+
+    if not (200 <= resp.status_code < 300):
+        logger.warning("Sheets webhook returned HTTP %s: %s", resp.status_code, resp.text[:2000])
+        return None, f"Sheets webhook returned HTTP {resp.status_code}."
+
+    try:
+        data = resp.json()
+    except ValueError:
+        logger.warning("Sheets webhook returned non-JSON: %s", resp.text[:500])
+        return None, "Sheets webhook returned an invalid response."
+
+    if not isinstance(data, dict) or not data.get("ok"):
+        err = data.get("error") if isinstance(data, dict) else "Unknown webhook error"
+        return None, f"Sheets webhook error: {err}"
+
+    return data, None
+
+
+async def check_already_logged_via_webhook(
+    today_str: str,
+    webhook_url: str | None = None,
+    webhook_secret: str | None = None,
+    sheet_name: str | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> tuple[bool, str | None]:
+    _sid, name = _get_sheet_config(sheet_name=sheet_name)
+    secret = (
+        webhook_secret
+        if webhook_secret is not None
+        else os.getenv("SHEETS_WEBHOOK_SECRET", "")
+    )
+    payload = {
+        "action": "check",
+        "secret": secret,
+        "sheet_name": name,
+        "date": today_str.strip(),
+        "headers": SHEET_HEADERS,
+    }
+    data, err = await _post_webhook(payload, webhook_url=webhook_url, client=client)
+    if err or not data:
+        return False, err or "Could not check Google Sheets via webhook."
+    return bool(data.get("already_logged", False)), None
+
+
+async def append_reflection_via_webhook(
+    row_values: list[Any],
+    webhook_url: str | None = None,
+    webhook_secret: str | None = None,
+    sheet_name: str | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> tuple[bool, str | None]:
+    _sid, name = _get_sheet_config(sheet_name=sheet_name)
+    secret = (
+        webhook_secret
+        if webhook_secret is not None
+        else os.getenv("SHEETS_WEBHOOK_SECRET", "")
+    )
+    payload = {
+        "action": "append",
+        "secret": secret,
+        "sheet_name": name,
+        "headers": SHEET_HEADERS,
+        "row": row_values,
+    }
+    _data, err = await _post_webhook(payload, webhook_url=webhook_url, client=client)
+    if err:
+        return False, err
+    return True, None

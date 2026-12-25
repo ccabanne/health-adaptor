@@ -1,0 +1,5 @@
+android-bridge/
+tests/
+.github/
+.venv/
+scripts/

@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.DailyReflectionBridge" parent="Theme.AppCompat.Light.NoActionBar">
+        <item name="colorPrimary">#577023</item>
+        <item name="android:statusBarColor">#577023</item>
+        <item name="android:windowBackground">#EEF1E9</item>
+    </style>
+</resources>

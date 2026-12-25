@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import os
 import re
 import secrets
 import time
@@ -220,6 +221,54 @@ async def logout() -> HTMLResponse:
     return response
 
 
+@app.get("/bridge")
+async def bridge_entry(
+    ts: str = "",
+    date: str = "",
+    bedtime: str = "",
+    wake_time: str = "",
+    hours_slept: str = "",
+    hrv_ms: str = "",
+    sig: str = "",
+) -> Any:
+    if not auth.verify_bridge_signature(
+        ts=ts,
+        date_str=date,
+        bedtime=bedtime,
+        wake_time=wake_time,
+        hours_slept=hours_slept,
+        hrv_ms=hrv_ms,
+        sig=sig,
+    ):
+        return HTMLResponse(
+            content="<h1>403 Forbidden</h1><p>Invalid or expired bridge signature.</p>",
+            status_code=403,
+        )
+
+    allowed_email = os.getenv("ALLOWED_EMAIL", "").strip()
+    if not allowed_email:
+        return HTMLResponse(
+            content="<h1>500 Configuration Error</h1><p>ALLOWED_EMAIL is not configured.</p>",
+            status_code=500,
+        )
+
+    session_data = {
+        "mode": "bridge",
+        "email": allowed_email,
+        "expires_at": int(time.time() + 12 * 3600),
+        "bridge_biometrics": {
+            "date": date.strip(),
+            "bedtime": bedtime.strip(),
+            "wake_time": wake_time.strip(),
+            "hours_slept": hours_slept.strip(),
+            "hrv_ms": hrv_ms.strip(),
+        },
+    }
+    response = RedirectResponse(url="/", status_code=303)
+    auth.set_session_cookie(response, session_data)
+    return response
+
+
 @app.get("/", response_class=HTMLResponse)
 async def index(
     request: Request,
@@ -228,22 +277,74 @@ async def index(
     today, _tz = health.get_local_date()
     today_str = today.isoformat()
 
-    async def _sync_sheets() -> tuple[bool, list[str]]:
-        _headers_ok, headers_warning = await sheets.ensure_headers(session["sheets_access_token"])
-        already, check_warning = await sheets.check_already_logged(
-            session["sheets_access_token"],
-            today_str,
-        )
-        sheet_warnings: list[str] = []
-        for msg in (headers_warning, check_warning):
-            if msg and msg not in sheet_warnings:
-                sheet_warnings.append(msg)
-        return already, sheet_warnings
+    if session.get("mode") == "bridge":
+        bio = session.get("bridge_biometrics") or {}
+        bio_date = bio.get("date") or today_str
+        bedtime_val = bio.get("bedtime") or None
+        wake_val = bio.get("wake_time") or None
+        hours_val: Optional[float] = None
+        if bio.get("hours_slept"):
+            try:
+                hours_val = round(float(bio["hours_slept"]), 2)
+            except ValueError:
+                hours_val = None
+        hrv_val: Optional[float] = None
+        if bio.get("hrv_ms"):
+            try:
+                hrv_val = round(float(bio["hrv_ms"]), 1)
+            except ValueError:
+                hrv_val = None
 
-    biometrics, (already_logged, sheet_warnings) = await asyncio.gather(
-        health.fetch_biometrics(session["health_access_token"], target_date=today),
-        _sync_sheets(),
-    )
+        sleep_autofilled = bool(bedtime_val or wake_val or hours_val is not None)
+        hrv_autofilled = hrv_val is not None
+        bio_warnings: list[str] = []
+        if not sleep_autofilled:
+            bio_warnings.append(
+                "No sleep data received from Health Connect yet. You can enter it manually."
+            )
+        if not hrv_autofilled:
+            bio_warnings.append(
+                "No HRV data received from Health Connect yet. You can enter it manually."
+            )
+
+        biometrics = health.BiometricsResult(
+            date_str=bio_date,
+            bedtime=bedtime_val,
+            wake_time=wake_val,
+            hours_slept=hours_val,
+            hrv_ms=hrv_val,
+            sleep_autofilled=sleep_autofilled,
+            hrv_autofilled=hrv_autofilled,
+            warnings=bio_warnings,
+        )
+
+        if sheets.is_webhook_configured():
+            already_logged, check_warning = await sheets.check_already_logged_via_webhook(bio_date)
+            sheet_warnings = [check_warning] if check_warning else []
+        else:
+            already_logged = False
+            sheet_warnings = ["SHEETS_WEBHOOK_URL is not configured for bridge mode."]
+
+        today_str = bio_date
+    else:
+        async def _sync_sheets() -> tuple[bool, list[str]]:
+            _headers_ok, headers_warning = await sheets.ensure_headers(
+                session["sheets_access_token"]
+            )
+            already, check_warning = await sheets.check_already_logged(
+                session["sheets_access_token"],
+                today_str,
+            )
+            sheet_warnings_inner: list[str] = []
+            for msg in (headers_warning, check_warning):
+                if msg and msg not in sheet_warnings_inner:
+                    sheet_warnings_inner.append(msg)
+            return already, sheet_warnings_inner
+
+        biometrics, (already_logged, sheet_warnings) = await asyncio.gather(
+            health.fetch_biometrics(session["health_access_token"], target_date=today),
+            _sync_sheets(),
+        )
 
     warnings = list(biometrics.warnings)
     for msg in sheet_warnings:
@@ -471,10 +572,15 @@ async def submit(
         "Yes" if doctor_result.submitted else "No",
         submitted_at,
     ]
-    sheets_saved, sheets_error = await sheets.append_reflection(
-        session["sheets_access_token"],
-        row_values,
-    )
+    if session.get("mode") == "bridge" or (
+        not session.get("sheets_access_token") and sheets.is_webhook_configured()
+    ):
+        sheets_saved, sheets_error = await sheets.append_reflection_via_webhook(row_values)
+    else:
+        sheets_saved, sheets_error = await sheets.append_reflection(
+            session["sheets_access_token"],
+            row_values,
+        )
 
     return templates.TemplateResponse(
         request=request,

@@ -138,6 +138,54 @@ def verify_csrf_token(
     return hmac.compare_digest(expected, token)
 
 
+def compute_bridge_signature(
+    ts: str,
+    date_str: str,
+    bedtime: str,
+    wake_time: str,
+    hours_slept: str,
+    hrv_ms: str,
+    secret: str | None = None,
+) -> str:
+    key = secret if secret is not None else os.getenv("BRIDGE_API_KEY", "")
+    if not key:
+        raise ValueError("BRIDGE_API_KEY environment variable is not set")
+    canonical = f"{ts}|{date_str}|{bedtime}|{wake_time}|{hours_slept}|{hrv_ms}"
+    return hmac.new(key.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def verify_bridge_signature(
+    ts: str,
+    date_str: str,
+    bedtime: str,
+    wake_time: str,
+    hours_slept: str,
+    hrv_ms: str,
+    sig: str,
+    max_age_seconds: int = 300,
+    secret: str | None = None,
+) -> bool:
+    key = secret if secret is not None else os.getenv("BRIDGE_API_KEY", "")
+    if not key or not ts or not sig:
+        return False
+    try:
+        ts_int = int(ts)
+    except ValueError:
+        return False
+    if abs(time.time() - ts_int) > max_age_seconds:
+        return False
+    expected = compute_bridge_signature(
+        ts=ts,
+        date_str=date_str,
+        bedtime=bedtime,
+        wake_time=wake_time,
+        hours_slept=hours_slept,
+        hrv_ms=hrv_ms,
+        secret=key,
+    )
+    return hmac.compare_digest(expected, sig.strip().lower())
+
+
 def is_email_allowed(email: str | None, allowed_email: str | None = None) -> bool:
     target = (
         allowed_email
@@ -249,6 +297,17 @@ async def get_valid_session(request: Request) -> dict[str, Any]:
     session = decrypt_session(raw_cookie)
     if not session:
         raise AuthRedirectError(clear_cookie=True)
+
+    if session.get("mode") == "bridge":
+        if not is_email_allowed(session.get("email")):
+            raise AuthRedirectError(clear_cookie=True)
+        try:
+            bridge_expires_at = float(session.get("expires_at", 0))
+        except (TypeError, ValueError):
+            raise AuthRedirectError(clear_cookie=True)
+        if time.time() >= bridge_expires_at:
+            raise AuthRedirectError(clear_cookie=True)
+        return session
 
     required_keys = (
         "email",
