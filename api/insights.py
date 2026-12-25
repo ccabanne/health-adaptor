@@ -8,9 +8,10 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import httpx
+if TYPE_CHECKING:
+    import httpx
 
 from api import http_client
 
@@ -648,6 +649,8 @@ async def generate_llm_summary(
             return LLMResult("", prov, chosen_model, "OpenAI returned no choices.")
         text = str((choices[0].get("message") or {}).get("content", "")).strip()
         return LLMResult(text=text, provider=prov, model=chosen_model)
+
+    import httpx
 
     http_cli = client if client is not None else http_client.get_shared_client()
     try:

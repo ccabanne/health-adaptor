@@ -1,20 +1,20 @@
 from __future__ import annotations
 
-import asyncio
 import os
-import ssl
 import weakref
-from typing import Optional
+from typing import TYPE_CHECKING, Any, Optional
 
-import certifi
-import httpx
+if TYPE_CHECKING:
+    import asyncio
+    import ssl
+    import httpx
 
 DEFAULT_TIMEOUT_SECONDS = 15.0
 DEFAULT_MAX_CONNECTIONS = 20
 DEFAULT_MAX_KEEPALIVE_CONNECTIONS = 10
 
-_ssl_context_cache: dict[tuple[str, str], ssl.SSLContext] = {}
-_loop_clients: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, tuple[tuple[str, str], httpx.AsyncClient]]" = (
+_ssl_context_cache: dict[tuple[str, str], Any] = {}
+_loop_clients: "weakref.WeakKeyDictionary[Any, tuple[tuple[str, str], Any]]" = (
     weakref.WeakKeyDictionary()
 )
 
@@ -33,12 +33,16 @@ def get_default_ssl_context() -> ssl.SSLContext:
     if ctx is not None:
         return ctx
 
+    import ssl
+
     cert_file, cert_dir = cert_key
     if cert_file:
         ctx = ssl.create_default_context(cafile=cert_file)
     elif cert_dir:
         ctx = ssl.create_default_context(capath=cert_dir)
     else:
+        import certifi
+
         ctx = ssl.create_default_context(cafile=certifi.where())
 
     if len(_ssl_context_cache) >= 8:
@@ -55,6 +59,9 @@ def _prune_closed_loops() -> None:
 
 def get_shared_client() -> httpx.AsyncClient:
     """Return a lazily-initialized pooled AsyncClient bound to the active event loop."""
+    import asyncio
+    import httpx
+
     loop = asyncio.get_running_loop()
     _prune_closed_loops()
     cert_key = _current_cert_key()
@@ -80,6 +87,10 @@ def get_shared_client() -> httpx.AsyncClient:
 
 async def close_shared_client() -> None:
     """Close and remove the shared AsyncClient for the current event loop, if any."""
+    if not _loop_clients:
+        return
+    import asyncio
+
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:

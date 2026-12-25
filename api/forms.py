@@ -7,10 +7,11 @@ import os
 import re
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
 
-import httpx
+if TYPE_CHECKING:
+    import httpx
 
 from api import http_client
 
@@ -217,6 +218,8 @@ async def submit_doctor_form(
             submitted=False,
             prefill_url=build_prefill_url(fid, items),
         )
+
+    import httpx
 
     effective_timeout = DOCTOR_FORM_TIMEOUT_SECONDS if timeout is None else timeout
     response_url = f"{GOOGLE_FORMS_BASE}/{fid}/formResponse"

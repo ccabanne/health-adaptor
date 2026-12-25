@@ -1,14 +1,14 @@
 from __future__ import annotations
 
-import asyncio
 import logging
 import os
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
-from typing import Any, Awaitable, TypeVar
+from typing import TYPE_CHECKING, Any, Awaitable, TypeVar
 from zoneinfo import ZoneInfo
 
-import httpx
+if TYPE_CHECKING:
+    import httpx
 
 from api import http_client
 
@@ -98,6 +98,8 @@ async def fetch_sleep(
         "filter": sleep_filter,
         "pageSize": 25,
     }
+
+    import httpx
 
     try:
         resp = await client.get(
@@ -246,6 +248,8 @@ async def fetch_hrv(
     }
     params = {"filter": hrv_filter}
 
+    import httpx
+
     try:
         resp = await client.get(
             url,
@@ -307,6 +311,8 @@ async def _fetch_daily_metric(
             f'AND {filter_prefix}.date < "{tomorrow.isoformat()}"'
         )
     }
+    import httpx
+
     try:
         resp = await client.get(
             url,
@@ -456,6 +462,8 @@ async def fetch_steps(
         },
         "windowSizeDays": 1,
     }
+    import httpx
+
     try:
         resp = await client.post(
             url,
@@ -489,6 +497,8 @@ async def _with_optional_timeout(
     coro: Awaitable[_T | None],
     metric_name: str,
 ) -> _T | None:
+    import asyncio
+
     try:
         return await asyncio.wait_for(coro, timeout=OPTIONAL_METRIC_TIMEOUT_SECONDS)
     except asyncio.TimeoutError:
@@ -502,6 +512,8 @@ async def fetch_biometrics(
     target_date: date | None = None,
     client: httpx.AsyncClient | None = None,
 ) -> BiometricsResult:
+    import asyncio
+
     today, tz = get_local_date(tz_name=tz_name, target_date=target_date)
     result = BiometricsResult(date_str=today.isoformat())
 

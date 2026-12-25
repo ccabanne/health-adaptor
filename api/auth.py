@@ -8,14 +8,17 @@ import json
 import logging
 import os
 import time
-from typing import Any, Optional
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any, Optional
 from urllib.parse import urlencode, urlparse
 
-import httpx
-from cryptography.fernet import Fernet, InvalidToken
 from fastapi import Request, Response
 
 from api import http_client
+
+if TYPE_CHECKING:
+    import httpx
+    from cryptography.fernet import Fernet
 
 logger = logging.getLogger(__name__)
 
@@ -53,11 +56,18 @@ class AuthRedirectError(Exception):
         self.clear_cookie = clear_cookie
 
 
+@lru_cache(maxsize=8)
+def _fernet_for_key(key: str) -> Fernet:
+    from cryptography.fernet import Fernet
+
+    return Fernet(key.encode("utf-8"))
+
+
 def get_fernet(secret_key: str | None = None) -> Fernet:
     key = secret_key if secret_key is not None else os.getenv("SESSION_SECRET_KEY", "")
     if not key:
         raise ValueError("SESSION_SECRET_KEY environment variable is not set")
-    return Fernet(key.encode("utf-8"))
+    return _fernet_for_key(key)
 
 
 def encrypt_session(session_data: dict[str, Any], secret_key: str | None = None) -> str:
@@ -72,6 +82,8 @@ def decrypt_session(token: str, secret_key: str | None = None) -> dict[str, Any]
     cleaned = token.strip()
     if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
         cleaned = cleaned[1:-1]
+    from cryptography.fernet import InvalidToken
+
     try:
         fernet = get_fernet(secret_key)
         decrypted = fernet.decrypt(cleaned.encode("utf-8"))
@@ -92,6 +104,25 @@ def is_secure_cookie(redirect_uri: str | None = None) -> bool:
     if parsed.scheme == "http" and hostname in {"localhost", "127.0.0.1"}:
         return False
     return True
+
+
+def build_session_cookie_header(
+    session_data: dict[str, Any],
+    secret_key: str | None = None,
+) -> bytes:
+    """Build raw Set-Cookie header value bytes matching Response.set_cookie."""
+    from http.cookies import SimpleCookie
+
+    encrypted = encrypt_session(session_data, secret_key=secret_key)
+    cookie: SimpleCookie = SimpleCookie()
+    cookie[COOKIE_NAME] = encrypted
+    cookie[COOKIE_NAME]["max-age"] = SESSION_MAX_AGE_SECONDS
+    cookie[COOKIE_NAME]["path"] = "/"
+    if is_secure_cookie():
+        cookie[COOKIE_NAME]["secure"] = True
+    cookie[COOKIE_NAME]["httponly"] = True
+    cookie[COOKIE_NAME]["samesite"] = "lax"
+    return cookie.output(header="").strip().encode("latin-1")
 
 
 def set_session_cookie(
@@ -310,6 +341,8 @@ async def refresh_access_token(
 ) -> dict[str, Any] | None:
     if not refresh_token:
         return None
+    import httpx
+
     data = {
         "refresh_token": refresh_token,
         "client_id": os.getenv("GOOGLE_CLIENT_ID", ""),

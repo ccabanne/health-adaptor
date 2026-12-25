@@ -4,10 +4,11 @@ import logging
 import os
 import re
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
-import httpx
+if TYPE_CHECKING:
+    import httpx
 
 from api import http_client
 
@@ -198,6 +199,8 @@ async def ensure_headers(
 
         return await _put_headers(http_client_inst)
 
+    import httpx
+
     http_cli = client if client is not None else http_client.get_shared_client()
     try:
         return await _run(http_cli)
@@ -292,6 +295,8 @@ async def check_already_logged(
     headers = {"Authorization": f"Bearer {access_token}"}
     target = today_str.strip()
 
+    import httpx
+
     async def _run(http_cli: httpx.AsyncClient) -> tuple[bool, str | None]:
         hint = _get_row_count_hint(sid, name)
         if hint is not None and hint > _CHECK_TAIL_MIN_ROWS and _ISO_DATE_RE.match(target):
@@ -382,6 +387,8 @@ async def append_reflection(
     }
     body = {"values": [row_values]}
 
+    import httpx
+
     http_cli = client if client is not None else http_client.get_shared_client()
     try:
         resp = await http_cli.post(
@@ -422,6 +429,8 @@ async def _post_webhook(
     url = (webhook_url if webhook_url is not None else os.getenv("SHEETS_WEBHOOK_URL", "")).strip()
     if not url:
         return None, "SHEETS_WEBHOOK_URL is not configured."
+
+    import httpx
 
     http_cli = client if client is not None else http_client.get_shared_client()
     try:
@@ -528,6 +537,8 @@ async def read_reflections(
         return [], "Google Sheets SPREADSHEET_ID is not configured."
 
     headers = {"Authorization": f"Bearer {access_token}"}
+
+    import httpx
 
     async def _fetch_full(http_cli: httpx.AsyncClient) -> tuple[list[list[str]], str | None]:
         range_ref = _format_range(name, "A:W")
@@ -904,6 +915,8 @@ async def append_digest(
                 return False, _extract_error_message(retry_resp)
 
         return False, _extract_error_message(resp)
+
+    import httpx
 
     http_cli = client if client is not None else http_client.get_shared_client()
     try:
