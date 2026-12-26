@@ -1108,7 +1108,7 @@ async def insights_page(
             "llm_model": os.getenv("LLM_MODEL", "").strip()
             or insights_mod.DEFAULT_MODELS.get(
                 os.getenv("LLM_PROVIDER", "gemini").strip().lower(),
-                "gemini-flash-latest",
+                "gemini-4-neon",
             ),
         },
     )
@@ -1218,7 +1218,7 @@ async def insights_generate(
             "llm_model": os.getenv("LLM_MODEL", "").strip()
             or insights_mod.DEFAULT_MODELS.get(
                 os.getenv("LLM_PROVIDER", "gemini").strip().lower(),
-                "gemini-flash-latest",
+                "gemini-4-neon",
             ),
         },
     )

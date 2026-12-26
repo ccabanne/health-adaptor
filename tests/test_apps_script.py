@@ -367,7 +367,7 @@ const okResp = {
   body_html: "<p>Summary html</p>",
   digest_sheet_name: "Digests",
   digest_headers: ["Date", "Type", "Model"],
-  digest_row: ["2026-12-24", "weekly_sunday", "gemini/gemini-flash-latest"],
+  digest_row: ["2026-12-24", "weekly_sunday", "gemini/gemini-4-neon"],
 };
 
 const results = {
@@ -394,7 +394,7 @@ console.log(JSON.stringify(results));
     assert happy["sentEmails"][0]["htmlBody"] == "<p>Summary html</p>"
     assert happy["digests"] == [
         ["Date", "Type", "Model"],
-        ["2026-12-24", "weekly_sunday", "gemini/gemini-flash-latest"],
+        ["2026-12-24", "weekly_sunday", "gemini/gemini-4-neon"],
     ]
 
     # 2. Non-200 HTTP throws loudly (does not silently swallow)
@@ -410,7 +410,7 @@ console.log(JSON.stringify(results));
     assert "Email failed" in partial["error"]
     assert partial["digests"] == [
         ["Date", "Type", "Model"],
-        ["2026-12-24", "weekly_sunday", "gemini/gemini-flash-latest"],
+        ["2026-12-24", "weekly_sunday", "gemini/gemini-4-neon"],
     ]
 
     # 4. finalize_digest isolates email error from archive success

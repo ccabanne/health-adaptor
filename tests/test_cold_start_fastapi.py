@@ -303,11 +303,11 @@ def test_compiled_templates_up_to_date_and_byte_for_byte_identical():
             "llm_error": None,
             "summary_html": "<h3>Summary</h3><p>All good &amp; steady.</p>",
             "summary_md": "## Summary\nAll good & steady.",
-            "model_label": "gemini/gemini-flash-latest",
+            "model_label": "gemini/gemini-4-neon",
             "digest_saved": True,
             "digest_save_error": None,
             "llm_provider": "gemini",
-            "llm_model": "gemini-flash-latest",
+            "llm_model": "gemini-4-neon",
         },
         "success.html": {
             "submission": {

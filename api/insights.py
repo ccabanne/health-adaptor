@@ -68,7 +68,7 @@ METRIC_DEFS: list[tuple[str, str, str, int]] = [
 ]
 
 DEFAULT_MODELS: dict[str, str] = {
-    "gemini": "gemini-flash-latest",
+    "gemini": "gemini-4-neon",
     "anthropic": "claude-sonnet-4-6",
     "openai": "gpt-5-mini",
 }
@@ -596,7 +596,11 @@ async def generate_llm_summary(
             if not candidates:
                 return LLMResult("", prov, chosen_model, "Gemini returned no candidates.")
             parts = (candidates[0].get("content") or {}).get("parts") or []
-            text = "".join(str(p.get("text", "")) for p in parts).strip()
+            text = "".join(
+                str(p.get("text", ""))
+                for p in parts
+                if isinstance(p, dict) and not p.get("thought")
+            ).strip()
             return LLMResult(text=text, provider=prov, model=chosen_model)
 
         if prov == "anthropic":

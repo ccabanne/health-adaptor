@@ -7,7 +7,7 @@ A lightweight, single-user personal health & reflection web app deployed on **Ve
 1. **Reduce daily friction** by auto-filling overnight biometrics (Sleep, HRV, and long-term vitals) into a mobile-friendly form styled after the doctor's Google Form.
 2. **Submit cleanly to the doctor's Google Form** (`direct_post`, with automatic `prefill_link` fallback if the form requires sign-in).
 3. **Archive a richer private history in Google Sheets** (23 columns: the 12 doctor-form fields + submission metadata + 9 long-term biometric columns that stay private to the sheet).
-4. **Surface longitudinal trends** with deterministic 7-day vs. 30-day rolling stats, on-demand LLM trend summaries (`gemini-flash-latest` by default), and an automated **Sunday 9 PM** email digest archived to a `Digests` tab.
+4. **Surface longitudinal trends** with deterministic 7-day vs. 30-day rolling stats, on-demand LLM trend summaries (`gemini-4-neon` by default), and an automated **Sunday 9 PM** email digest archived to a `Digests` tab.
 
 ---
 
@@ -158,7 +158,7 @@ Copy `.env.example` to `.env` for local development and mirror the values in **V
 | `SHEETS_WEBHOOK_URL` | Bridge / Digest | Deployed Web app URL from `scripts/sheets_apps_script.gs`. |
 | `SHEETS_WEBHOOK_SECRET` | Bridge / Digest | Must match `WEBHOOK_SECRET` in Apps Script Properties. |
 | `LLM_PROVIDER` | Insights / Digest | `gemini` (default), `anthropic`, or `openai`. |
-| `LLM_MODEL` | Insights / Digest | Defaults to `gemini-flash-latest` (Gemini), `claude-sonnet-4-6` (Anthropic), or `gpt-5-mini` (OpenAI). |
+| `LLM_MODEL` | Insights / Digest | Defaults to `gemini-4-neon` (Gemini), `claude-sonnet-4-6` (Anthropic), or `gpt-5-mini` (OpenAI). |
 | `LLM_API_KEY` | Insights / Digest | API key for the chosen provider. **Use a billing-enabled Gemini key** so health notes aren't used for model training. |
 | `DIGEST_CRON_SECRET` | Sunday Digest | Must match `DIGEST_CRON_SECRET` in Apps Script Properties. |
 | `DIGEST_SHEET_NAME` | Insights / Digest | Archive tab name (default: `Digests`). |

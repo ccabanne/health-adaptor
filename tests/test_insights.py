@@ -118,7 +118,7 @@ def _setup_env(monkeypatch) -> tuple[TestClient, str]:
     monkeypatch.setenv("SHEETS_WEBHOOK_URL", "https://script.google.com/macros/s/TEST/exec")
     monkeypatch.setenv("SHEETS_WEBHOOK_SECRET", "wh-secret")
     monkeypatch.setenv("LLM_PROVIDER", "gemini")
-    monkeypatch.setenv("LLM_MODEL", "gemini-flash-latest")
+    monkeypatch.setenv("LLM_MODEL", "gemini-4-neon")
     monkeypatch.setenv("LLM_API_KEY", "test-gemini-key")
     monkeypatch.setenv("DIGEST_CRON_SECRET", "cron-secret-xyz")
 
@@ -163,7 +163,18 @@ def test_generate_llm_summary_gemini_anthropic_openai():
         if request.url.host == "generativelanguage.googleapis.com":
             return httpx.Response(
                 200,
-                json={"candidates": [{"content": {"parts": [{"text": "## Summary\n- Gemini OK"}]}}]},
+                json={
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {"text": "Internal reasoning step", "thought": True},
+                                    {"text": "## Summary\n- Gemini OK"},
+                                ]
+                            }
+                        }
+                    ]
+                },
             )
         if request.url.host == "api.anthropic.com":
             return httpx.Response(
@@ -181,7 +192,7 @@ def test_generate_llm_summary_gemini_anthropic_openai():
 
     async def _run():
         async with httpx.AsyncClient(transport=transport) as client:
-            g = await insights.generate_llm_summary("sys", "usr", provider="gemini", api_key="gk", model="gemini-flash-latest", client=client)
+            g = await insights.generate_llm_summary("sys", "usr", provider="gemini", api_key="gk", model="gemini-4-neon", client=client)
             a = await insights.generate_llm_summary("sys", "usr", provider="anthropic", api_key="ak", client=client)
             o = await insights.generate_llm_summary("sys", "usr", provider="openai", api_key="ok", client=client)
             return g, a, o
@@ -189,7 +200,7 @@ def test_generate_llm_summary_gemini_anthropic_openai():
     g, a, o = asyncio.run(_run())
     assert g.text == "## Summary\n- Gemini OK"
     assert g.error is None
-    assert "gemini-flash-latest:generateContent" in seen[0][1]
+    assert "gemini-4-neon:generateContent" in seen[0][1]
     assert seen[0][2]["x-goog-api-key"] == "gk"
     assert a.text == "Claude OK"
     assert o.text == "OpenAI OK"
@@ -217,7 +228,7 @@ def test_insights_get_and_generate_routes(monkeypatch):
         return insights.LLMResult(
             text="## 7-Day Snapshot vs. 30-Day Baseline\n- Sleep averaged 7.75h.",
             provider="gemini",
-            model="gemini-flash-latest",
+            model="gemini-4-neon",
         )
 
     async def fake_append_digest(row_values, **kwargs):
@@ -234,7 +245,7 @@ def test_insights_get_and_generate_routes(monkeypatch):
     assert "30d Trend" in r_get.text
     assert "<svg" in r_get.text
     assert "Medication change date" in r_get.text
-    assert "gemini-flash-latest" in r_get.text
+    assert "gemini-4-neon" in r_get.text
 
     # Bad CSRF rejected
     r_bad = client.post("/insights/generate", data={"csrf_token": "wrong"})
@@ -249,7 +260,7 @@ def test_insights_get_and_generate_routes(monkeypatch):
     assert "Digests" in r_post.text
     assert len(saved_digests) == 1
     assert saved_digests[0][1] == "on_demand"
-    assert saved_digests[0][2] == "gemini/gemini-flash-latest"
+    assert saved_digests[0][2] == "gemini/gemini-4-neon"
 
 
 def test_weekly_digest_auth_and_happy_path(monkeypatch):
@@ -264,7 +275,7 @@ def test_weekly_digest_auth_and_happy_path(monkeypatch):
         return insights.LLMResult(
             text="## 7-Day Snapshot vs. 30-Day Baseline\n- Steady week.",
             provider="gemini",
-            model="gemini-flash-latest",
+            model="gemini-4-neon",
         )
 
     async def fake_send_email(to_email, subject, body_text, body_html="", **kwargs):
@@ -293,7 +304,7 @@ def test_weekly_digest_auth_and_happy_path(monkeypatch):
     assert body["ok"] is True
     assert body["email_sent"] is True
     assert body["digest_archived"] is True
-    assert body["model"] == "gemini/gemini-flash-latest"
+    assert body["model"] == "gemini/gemini-4-neon"
     assert emails_sent[0]["to"] == "owner@gmail.com"
     assert "Weekly Digest" in emails_sent[0]["subject"]
     assert len(digests_saved) == 1
@@ -390,7 +401,7 @@ def test_insights_cache_avoids_double_fetch_invalidates_on_submit_and_never_cach
         return insights.LLMResult(
             text="## 7-Day Snapshot vs. 30-Day Baseline\n- Cached OK.",
             provider="gemini",
-            model="gemini-flash-latest",
+            model="gemini-4-neon",
         )
 
     async def fake_doctor(submission, **kwargs):
@@ -464,7 +475,7 @@ def test_weekly_digest_skips_sparklines_on_large_history(monkeypatch):
         return insights.LLMResult(
             text="## 7-Day Snapshot vs. 30-Day Baseline\n- Digest OK.",
             provider="gemini",
-            model="gemini-flash-latest",
+            model="gemini-4-neon",
         )
 
     async def fake_send_email(*args, **kwargs):
@@ -499,7 +510,7 @@ def test_weekly_digest_push_pull_mode_skips_all_webhooks(monkeypatch):
         return insights.LLMResult(
             text="## 7-Day Snapshot vs. 30-Day Baseline\n- Push-pull digest OK.",
             provider="gemini",
-            model="gemini-flash-latest",
+            model="gemini-4-neon",
         )
 
     monkeypatch.setattr(index.sheets, "read_reflections_via_webhook", fail_webhook)
@@ -525,8 +536,8 @@ def test_weekly_digest_push_pull_mode_skips_all_webhooks(monkeypatch):
     assert body["digest_headers"] == sheets.DIGEST_HEADERS
     assert len(body["digest_row"]) == len(sheets.DIGEST_HEADERS)
     assert body["digest_row"][1] == "weekly_sunday"
-    assert body["digest_row"][2] == "gemini/gemini-flash-latest"
-    assert body["model"] == "gemini/gemini-flash-latest"
+    assert body["digest_row"][2] == "gemini/gemini-4-neon"
+    assert body["model"] == "gemini/gemini-4-neon"
 
 
 def test_weekly_digest_inline_rows_without_local_delivery_skips_read_boomerang(monkeypatch):
@@ -541,7 +552,7 @@ def test_weekly_digest_inline_rows_without_local_delivery_skips_read_boomerang(m
         return insights.LLMResult(
             text="## 7-Day Snapshot vs. 30-Day Baseline\n- Inline rows OK.",
             provider="gemini",
-            model="gemini-flash-latest",
+            model="gemini-4-neon",
         )
 
     async def fake_email(to_email, subject, body_text, body_html="", **kwargs):
@@ -581,7 +592,7 @@ def test_weekly_digest_legacy_parallel_and_failure_isolation(monkeypatch):
         return insights.LLMResult(
             text="## 7-Day Snapshot vs. 30-Day Baseline\n- Parallel test.",
             provider="gemini",
-            model="gemini-flash-latest",
+            model="gemini-4-neon",
         )
 
     # 1. Verify email + archive execute concurrently (both enter before either finishes)
@@ -746,7 +757,7 @@ def test_insights_oauth_prefers_direct_sheets_api_over_webhook(monkeypatch):
         return insights.LLMResult(
             text="## 7-Day Snapshot vs. 30-Day Baseline\n- Direct Sheets OK.",
             provider="gemini",
-            model="gemini-flash-latest",
+            model="gemini-4-neon",
         )
 
     async def fake_direct_digest(access_token, row_values, **kwargs):
@@ -806,7 +817,7 @@ def test_insights_generate_falls_back_to_webhook_when_direct_fails_and_vice_vers
         return insights.LLMResult(
             text="## 7-Day Snapshot vs. 30-Day Baseline\n- Fallback OK.",
             provider="gemini",
-            model="gemini-flash-latest",
+            model="gemini-4-neon",
         )
 
     async def failing_direct_digest(access_token, row_values, **kwargs):
