@@ -55,3 +55,26 @@ def test_shared_client_close_and_recreate_on_same_loop():
         await http_client.close_shared_client()
 
     asyncio.run(_run())
+
+
+def test_shared_client_drops_set_cookie_headers_across_requests():
+    http_client.reset_shared_client()
+    seen_cookie_headers: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_cookie_headers.append(request.headers.get("cookie"))
+        return httpx.Response(
+            200,
+            headers={"Set-Cookie": "S=script_cookie; Domain=.google.com; Path=/"},
+        )
+
+    async def _run():
+        client = http_client.get_shared_client()
+        client._transport = httpx.MockTransport(handler)
+        await client.get("https://script.google.com/macros/s/test/exec")
+        await client.post("https://docs.google.com/forms/d/e/test/formResponse")
+        assert len(client.cookies) == 0
+        await http_client.close_shared_client()
+
+    asyncio.run(_run())
+    assert seen_cookie_headers == [None, None]

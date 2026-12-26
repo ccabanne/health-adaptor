@@ -81,6 +81,12 @@ def get_shared_client() -> httpx.AsyncClient:
         limits=limits,
         verify=get_default_ssl_context(),
     )
+
+    async def _drop_shared_cookies(_response: Any) -> None:
+        if client.cookies:
+            client.cookies.clear()
+
+    client.event_hooks["response"].append(_drop_shared_cookies)
     _loop_clients[loop] = (cert_key, client)
     return client
 

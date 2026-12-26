@@ -227,3 +227,71 @@ def test_parse_field_map_caches_respects_env_changes_and_returns_copy(monkeypatc
 
     monkeypatch.setenv("DOCTOR_FORM_FIELD_MAP", '{"notes":"entry.2","hrv_ms":"entry.3"}')
     assert forms.parse_field_map() == {"notes": "entry.2", "hrv_ms": "entry.3"}
+
+    # Accidental outer single quotes pasted from .env.example into Vercel env vars
+    monkeypatch.setenv("DOCTOR_FORM_FIELD_MAP", "'{\"notes\":\"entry.9\"}'")
+    assert forms.parse_field_map() == {"notes": "entry.9"}
+
+
+def test_submit_doctor_form_http_400_extracts_google_field_errors():
+    google_400_html = (
+        '<div class="Qr7Oae" role="listitem">'
+        '<div role="heading"><span>HRV</span><span> *</span></div>'
+        '<div role="alert"><span>Must be a number between 0 and 50</span></div>'
+        '</div>'
+        '<div class="Qr7Oae" role="listitem">'
+        '<div role="heading"><span>Notes</span><span> *</span></div>'
+        '<div role="alert"><span>This is a required question</span></div>'
+        '</div>'
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, text=google_400_html)
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await forms.submit_doctor_form(
+                SAMPLE_SUBMISSION,
+                form_id="FORM123",
+                mode="direct_post",
+                field_map=SAMPLE_MAP,
+                client=client,
+            )
+
+    result = asyncio.run(_run())
+    assert result.submitted is False
+    assert result.status_code == 400
+    assert result.prefill_url is not None
+    assert "HTTP 400" in (result.error or "")
+    assert "HRV: Must be a number between 0 and 50" in (result.error or "")
+    assert "Notes: This is a required question" in (result.error or "")
+
+
+def test_submit_doctor_form_uses_isolated_cookie_free_client_by_default(monkeypatch):
+    seen_clients: list[httpx.AsyncClient] = []
+    real_async_client = httpx.AsyncClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert "cookie" not in request.headers
+        return httpx.Response(200, text="Recorded")
+
+    class _RecordingClient(real_async_client):
+        def __init__(self, *args, **kwargs):
+            kwargs["transport"] = httpx.MockTransport(handler)
+            super().__init__(*args, **kwargs)
+            seen_clients.append(self)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _RecordingClient)
+
+    async def _run():
+        return await forms.submit_doctor_form(
+            SAMPLE_SUBMISSION,
+            form_id="FORM123",
+            mode="direct_post",
+            field_map=SAMPLE_MAP,
+        )
+
+    result = asyncio.run(_run())
+    assert result.submitted is True
+    assert len(seen_clients) == 1
+    assert seen_clients[0].is_closed

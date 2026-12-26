@@ -916,7 +916,6 @@ async def submit(
     shared_client = _get_submodule("http_client").get_shared_client()
     doctor_result = await forms_mod.submit_doctor_form(
         cleaned,
-        client=shared_client,
         timeout=forms_mod.DOCTOR_FORM_TIMEOUT_SECONDS,
     )
 

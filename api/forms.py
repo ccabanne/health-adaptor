@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import logging
 import os
@@ -23,6 +24,10 @@ DOCTOR_FORM_TIMEOUT_SECONDS = 4.0
 
 _TIME_SUFFIX_RE = re.compile(r"^(entry\.\d+)_(hour|minute)$")
 _DATE_SUFFIX_RE = re.compile(r"^(entry\.\d+)_(year|month|day)$")
+_FORM_ALERT_RE = re.compile(r'role="alert"[^>]*>.*?<span[^>]*>([^<]+)</span>', re.S)
+_FORM_HEADING_RE = re.compile(r'role="heading"[^>]*>(.*?)</div>', re.S)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_HTML_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
 
 
 @dataclass
@@ -36,8 +41,11 @@ class DoctorFormResult:
 
 @lru_cache(maxsize=8)
 def _parse_field_map_cached(raw: str) -> tuple[tuple[str, str], ...]:
+    cleaned = raw.strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {"'", '"'}:
+        cleaned = cleaned[1:-1].strip()
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(cleaned)
     except json.JSONDecodeError as exc:
         logger.warning("Invalid DOCTOR_FORM_FIELD_MAP JSON: %s", exc)
         return ()
@@ -45,6 +53,43 @@ def _parse_field_map_cached(raw: str) -> tuple[tuple[str, str], ...]:
         logger.warning("DOCTOR_FORM_FIELD_MAP must be a JSON object")
         return ()
     return tuple((str(k), str(v)) for k, v in parsed.items() if k and v)
+
+
+def _extract_form_error_detail(body: str) -> str | None:
+    if not body:
+        return None
+    field_errors: list[str] = []
+    seen: set[str] = set()
+    if 'role="listitem"' in body:
+        for block in body.split('role="listitem"')[1:]:
+            err_match = _FORM_ALERT_RE.search(block)
+            if not err_match:
+                continue
+            err_text = " ".join(html.unescape(err_match.group(1)).split())
+            if not err_text:
+                continue
+            heading_match = _FORM_HEADING_RE.search(block)
+            if heading_match:
+                raw_title = _HTML_TAG_RE.sub(" ", heading_match.group(1))
+                title = " ".join(html.unescape(raw_title).split()).rstrip("*").strip()
+            else:
+                title = ""
+            entry = f"{title}: {err_text}" if title else err_text
+            if entry not in seen:
+                seen.add(entry)
+                field_errors.append(entry)
+                if len(field_errors) >= 3:
+                    break
+    if field_errors:
+        joined = "; ".join(field_errors)
+        return joined[:240]
+
+    title_match = _HTML_TITLE_RE.search(body)
+    if title_match:
+        page_title = " ".join(html.unescape(title_match.group(1)).split())
+        if page_title and ("error" in page_title.lower() or "400" in page_title):
+            return page_title[:160]
+    return None
 
 
 def parse_field_map(raw_json: str | None = None) -> dict[str, str]:
@@ -225,18 +270,36 @@ async def submit_doctor_form(
     response_url = f"{GOOGLE_FORMS_BASE}/{fid}/formResponse"
     encoded_body = urlencode(items).encode("utf-8")
     headers = {"Content-Type": "application/x-www-form-urlencoded"}
-    http_cli = client if client is not None else http_client.get_shared_client()
     try:
-        resp = await asyncio.wait_for(
-            http_cli.post(
-                response_url,
-                content=encoded_body,
-                headers=headers,
-                follow_redirects=False,
+        if client is not None:
+            resp = await asyncio.wait_for(
+                client.post(
+                    response_url,
+                    content=encoded_body,
+                    headers=headers,
+                    follow_redirects=False,
+                    timeout=effective_timeout,
+                ),
                 timeout=effective_timeout,
-            ),
-            timeout=effective_timeout,
-        )
+            )
+        else:
+            # Use an isolated cookie-free client (reusing cached SSLContext) so cookies
+            # from other Google subdomains never leak into docs.google.com/forms.
+            async with httpx.AsyncClient(
+                timeout=effective_timeout,
+                follow_redirects=False,
+                verify=http_client.get_default_ssl_context(),
+            ) as owned_client:
+                resp = await asyncio.wait_for(
+                    owned_client.post(
+                        response_url,
+                        content=encoded_body,
+                        headers=headers,
+                        follow_redirects=False,
+                        timeout=effective_timeout,
+                    ),
+                    timeout=effective_timeout,
+                )
     except (httpx.HTTPError, asyncio.TimeoutError) as exc:
         detail = str(exc) or f"timed out after {effective_timeout:.1f}s"
         logger.warning("Doctor form POST failed: %s", detail)
@@ -271,11 +334,17 @@ async def submit_doctor_form(
             error="The doctor's form redirected (likely requires Google sign-in). Use the pre-filled link below.",
         )
 
-    logger.warning("Doctor form POST returned HTTP %s", resp.status_code)
+    form_detail = _extract_form_error_detail(resp.text)
+    if form_detail:
+        logger.warning("Doctor form POST returned HTTP %s: %s", resp.status_code, form_detail)
+        error_msg = f"Doctor's form returned HTTP {resp.status_code} ({form_detail}). Use the pre-filled link below."
+    else:
+        logger.warning("Doctor form POST returned HTTP %s", resp.status_code)
+        error_msg = f"Doctor's form returned HTTP {resp.status_code}. Use the pre-filled link below."
     return DoctorFormResult(
         mode="direct_post",
         submitted=False,
         prefill_url=prefill_url,
         status_code=resp.status_code,
-        error=f"Doctor's form returned HTTP {resp.status_code}. Use the pre-filled link below.",
+        error=error_msg,
     )
