@@ -618,3 +618,111 @@ def test_run_backfill_dry_run_apply_and_notes_only(monkeypatch):
     # Notes-only skipped Health API entirely
     assert notes_only["notes_only"] is True
     assert health_during_notes_only == 0
+
+
+def test_fetch_secondary_biometrics_merges_split_sleep_and_dedups_chunk_overlap():
+    sleep_filters: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/dataTypes/sleep/dataPoints"):
+            sleep_filters.append(request.url.params["filter"])
+            return httpx.Response(
+                200,
+                json={
+                    "dataPoints": [
+                        {
+                            "name": "users/me/dataTypes/sleep/dataPoints/seg1",
+                            "sleep": {
+                                # Pre-midnight split segment: 2026-12-26 22:34 -> 23:50 PST
+                                "interval": {
+                                    "startTime": "2026-12-27T06:34:00Z",
+                                    "endTime": "2026-12-27T07:50:00Z",
+                                    "endUtcOffset": "-28800s",
+                                },
+                                "summary": {
+                                    "minutesAsleep": "70",
+                                    "minutesInSleepPeriod": "76",
+                                    "minutesAwake": "6",
+                                    "stagesSummary": [
+                                        {"type": "DEEP", "minutes": "20"},
+                                        {"type": "REM", "minutes": "10"},
+                                        {"type": "LIGHT", "minutes": "40"},
+                                        {"type": "AWAKE", "minutes": "6"},
+                                    ],
+                                },
+                                "metadata": {"mainSleep": False, "nap": False},
+                            },
+                        },
+                        {
+                            "name": "users/me/dataTypes/sleep/dataPoints/seg2",
+                            "sleep": {
+                                # Anchor segment: 2026-12-27 02:07 -> 05:57 PST
+                                "interval": {
+                                    "startTime": "2026-12-27T10:07:00Z",
+                                    "endTime": "2026-12-27T13:57:00Z",
+                                    "endUtcOffset": "-28800s",
+                                },
+                                "summary": {
+                                    "minutesAsleep": "209",
+                                    "minutesInSleepPeriod": "230",
+                                    "minutesAwake": "21",
+                                    "stagesSummary": [
+                                        {"type": "DEEP", "minutes": "40"},
+                                        {"type": "REM", "minutes": "55"},
+                                        {"type": "LIGHT", "minutes": "114"},
+                                        {"type": "AWAKE", "minutes": "21"},
+                                    ],
+                                },
+                                "metadata": {"mainSleep": True, "nap": False},
+                            },
+                        },
+                        {
+                            "name": "users/me/dataTypes/sleep/dataPoints/nap1",
+                            "sleep": {
+                                # Explicit daytime nap -> excluded
+                                "interval": {
+                                    "startTime": "2026-12-27T21:00:00Z",
+                                    "endTime": "2026-12-27T22:00:00Z",
+                                    "endUtcOffset": "-28800s",
+                                },
+                                "summary": {
+                                    "minutesAsleep": "55",
+                                    "minutesInSleepPeriod": "60",
+                                    "minutesAwake": "5",
+                                    "stagesSummary": [{"type": "LIGHT", "minutes": "55"}],
+                                },
+                                "metadata": {"mainSleep": False, "nap": True},
+                            },
+                        },
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"dataPoints": [], "rollupDataPoints": []})
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await health.fetch_secondary_biometrics_for_dates(
+                "tok",
+                [date(2026, 8, 1), date(2026, 12, 27)],
+                needed_keys={
+                    "sleep_deep_min",
+                    "sleep_rem_min",
+                    "sleep_light_min",
+                    "sleep_awake_min",
+                    "sleep_efficiency_pct",
+                },
+                tz_name="America/Los_Angeles",
+                client=client,
+            )
+
+    by_date, warnings = asyncio.run(_run())
+    assert warnings == []
+    assert len(sleep_filters) == 2
+    assert 'sleep.interval.civil_end_time >= "2026-12-26T18:00:00"' in sleep_filters[1]
+    day = by_date["2026-12-27"]
+    assert day["sleep_deep_min"] == "60"
+    assert day["sleep_rem_min"] == "65"
+    assert day["sleep_light_min"] == "154"
+    # 6 + 21 + 137 min gap (23:50 -> 02:07) = 164
+    assert day["sleep_awake_min"] == "164"
+    assert day["sleep_efficiency_pct"] == f"{round(279 / 443 * 100.0, 1):.1f}"

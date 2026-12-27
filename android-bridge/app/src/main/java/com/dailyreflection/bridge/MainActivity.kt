@@ -564,52 +564,104 @@ class MainActivity : ComponentActivity() {
                 )
             } ?: return SleepSummary(errorMessage = "Sleep read timed out; opening form.")
 
-            var mainSleep: SleepSessionRecord? = null
+            var anchor: SleepSessionRecord? = null
             var maxDurationMin = Long.MIN_VALUE
             for (session in sleepResponse.records) {
                 if (session.endTime.atZone(zone).toLocalDate() == today) {
                     val durMin = Duration.between(session.startTime, session.endTime).toMinutes()
-                    if (mainSleep == null || durMin > maxDurationMin) {
-                        mainSleep = session
+                    if (anchor == null || durMin > maxDurationMin) {
+                        anchor = session
                         maxDurationMin = durMin
                     }
                 }
             }
-            if (mainSleep == null) return SleepSummary()
+            if (anchor == null) return SleepSummary()
 
-            val bedtime = mainSleep.startTime.atZone(zone).format(HHMM_FORMATTER)
-            val wakeTime = mainSleep.endTime.atZone(zone).format(HHMM_FORMATTER)
-            val totalSeconds = Duration.between(mainSleep.startTime, mainSleep.endTime).seconds
+            val lookbackCutoff = today.minusDays(1).atTime(SPLIT_SLEEP_LOOKBACK_HOUR, 0).atZone(zone).toInstant()
+            val remaining = sleepResponse.records.filterTo(mutableListOf()) {
+                it !== anchor && it.endTime >= lookbackCutoff && it.endTime > it.startTime
+            }
+            val mergedSessions = mutableListOf(anchor)
+            var clusterStart = anchor.startTime
+            var clusterEnd = anchor.endTime
+
+            while (remaining.isNotEmpty()) {
+                var bestIdx = -1
+                var bestGapSec = Long.MAX_VALUE
+                var bestDurSec = Long.MIN_VALUE
+                for (i in remaining.indices) {
+                    val cand = remaining[i]
+                    val overlapsCluster = mergedSessions.any { seg ->
+                        cand.endTime > seg.startTime && cand.startTime < seg.endTime
+                    }
+                    if (overlapsCluster) continue
+                    val gapSec = when {
+                        cand.endTime <= clusterStart -> {
+                            val diff = Duration.between(cand.endTime, clusterStart).seconds
+                            if (diff in 0L..MAX_SPLIT_SLEEP_GAP_SECONDS) diff else null
+                        }
+                        cand.startTime >= clusterEnd -> {
+                            val diff = Duration.between(clusterEnd, cand.startTime).seconds
+                            if (diff in 0L..MAX_SPLIT_SLEEP_GAP_SECONDS) diff else null
+                        }
+                        else -> null
+                    } ?: continue
+                    val durSec = Duration.between(cand.startTime, cand.endTime).seconds
+                    if (gapSec < bestGapSec || (gapSec == bestGapSec && durSec > bestDurSec)) {
+                        bestGapSec = gapSec
+                        bestDurSec = durSec
+                        bestIdx = i
+                    }
+                }
+                if (bestIdx < 0) break
+                val picked = remaining.removeAt(bestIdx)
+                mergedSessions.add(picked)
+                if (picked.startTime < clusterStart) clusterStart = picked.startTime
+                if (picked.endTime > clusterEnd) clusterEnd = picked.endTime
+            }
+
+            mergedSessions.sortBy { it.startTime }
+            val earliestStart = mergedSessions.first().startTime
+            val latestEnd = mergedSessions.last().endTime
+            val bedtime = earliestStart.atZone(zone).format(HHMM_FORMATTER)
+            val wakeTime = latestEnd.atZone(zone).format(HHMM_FORMATTER)
+            val totalSeconds = Duration.between(earliestStart, latestEnd).seconds
 
             var asleepSec = 0L
             var deepSec = 0L
             var remSec = 0L
             var lightSec = 0L
             var awakeSec = 0L
-            val hasStages = mainSleep.stages.isNotEmpty()
-            if (hasStages) {
-                for (stage in mainSleep.stages) {
-                    val sec = Duration.between(stage.startTime, stage.endTime).seconds
-                    when (stage.stage) {
-                        SleepSessionRecord.STAGE_TYPE_AWAKE,
-                        SleepSessionRecord.STAGE_TYPE_AWAKE_IN_BED,
-                        SleepSessionRecord.STAGE_TYPE_OUT_OF_BED -> awakeSec += sec
-                        else -> {
-                            asleepSec += sec
-                            when (stage.stage) {
-                                SleepSessionRecord.STAGE_TYPE_DEEP -> deepSec += sec
-                                SleepSessionRecord.STAGE_TYPE_REM -> remSec += sec
-                                SleepSessionRecord.STAGE_TYPE_LIGHT -> lightSec += sec
+            for (session in mergedSessions) {
+                if (session.stages.isNotEmpty()) {
+                    for (stage in session.stages) {
+                        val sec = Duration.between(stage.startTime, stage.endTime).seconds
+                        when (stage.stage) {
+                            SleepSessionRecord.STAGE_TYPE_AWAKE,
+                            SleepSessionRecord.STAGE_TYPE_AWAKE_IN_BED,
+                            SleepSessionRecord.STAGE_TYPE_OUT_OF_BED -> awakeSec += sec
+                            else -> {
+                                asleepSec += sec
+                                when (stage.stage) {
+                                    SleepSessionRecord.STAGE_TYPE_DEEP -> deepSec += sec
+                                    SleepSessionRecord.STAGE_TYPE_REM -> remSec += sec
+                                    SleepSessionRecord.STAGE_TYPE_LIGHT -> lightSec += sec
+                                }
                             }
                         }
                     }
+                } else {
+                    asleepSec += Duration.between(session.startTime, session.endTime).seconds
                 }
             }
+            for (i in 0 until mergedSessions.size - 1) {
+                val gapSec = Duration.between(mergedSessions[i].endTime, mergedSessions[i + 1].startTime).seconds
+                if (gapSec > 0L) awakeSec += gapSec
+            }
 
-            val asleepSeconds = if (hasStages) asleepSec else totalSeconds
-            val hoursSlept = String.format(Locale.US, "%.2f", (asleepSeconds / 60.0) / 60.0)
+            val hoursSlept = String.format(Locale.US, "%.2f", (asleepSec / 60.0) / 60.0)
             val efficiencyPct = if (totalSeconds > 0) {
-                val eff = (asleepSeconds.toDouble() / totalSeconds.toDouble()) * 100.0
+                val eff = (asleepSec.toDouble() / totalSeconds.toDouble()) * 100.0
                 String.format(Locale.US, "%.1f", eff)
             } else {
                 null
@@ -624,8 +676,8 @@ class MainActivity : ComponentActivity() {
                 remMin = if (remSec > 0) Math.round(remSec / 60.0).toString() else null,
                 lightMin = if (lightSec > 0) Math.round(lightSec / 60.0).toString() else null,
                 awakeMin = if (awakeSec > 0) Math.round(awakeSec / 60.0).toString() else null,
-                hrvStart = mainSleep.startTime,
-                hrvEnd = mainSleep.endTime,
+                hrvStart = earliestStart,
+                hrvEnd = latestEnd,
             )
         } catch (ce: CancellationException) {
             throw ce
@@ -912,6 +964,8 @@ class MainActivity : ComponentActivity() {
         private const val KEY_BRIDGE_SECRET = "bridge_secret"
         private const val PRIMARY_QUERY_TIMEOUT_MS = 5_000L
         private const val OPTIONAL_QUERY_TIMEOUT_MS = 2_000L
+        private const val SPLIT_SLEEP_LOOKBACK_HOUR = 18
+        private const val MAX_SPLIT_SLEEP_GAP_SECONDS = 4L * 3600L
         private val HHMM_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm", Locale.US)
         private val HEX_CHARS: CharArray = "0123456789abcdef".toCharArray()
     }

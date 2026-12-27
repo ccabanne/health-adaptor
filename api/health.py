@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Awaitable, TypeVar
 from zoneinfo import ZoneInfo
 
@@ -19,6 +19,8 @@ HTTP_TIMEOUT_SECONDS = 15.0
 OPTIONAL_METRIC_TIMEOUT_SECONDS = 2.0
 EXTRA_METRIC_TIMEOUT_SECONDS = 8.0
 EXTRA_METRIC_RETRY_DELAY_SECONDS = 0.25
+SPLIT_SLEEP_LOOKBACK_HOUR = 18
+MAX_SPLIT_SLEEP_GAP_SECONDS = 4 * 3600
 
 SECONDARY_BIOMETRIC_KEYS: tuple[str, ...] = (
     "resting_hr_bpm",
@@ -231,16 +233,231 @@ def _parse_sleep_record(sleep_obj: dict[str, Any], tz: ZoneInfo) -> dict[str, An
     }
 
 
+def _parse_iso_utc(iso_str: str) -> datetime | None:
+    if not iso_str or not isinstance(iso_str, str):
+        return None
+    normalized = iso_str[:-1] + "+00:00" if iso_str.endswith("Z") else iso_str
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _select_overnight_sleep_records(
+    all_sleeps: list[dict[str, Any]],
+    target_day_str: str,
+    tz: ZoneInfo,
+    *,
+    allow_missing_end_date: bool = False,
+) -> list[dict[str, Any]]:
+    main_sleeps: list[dict[str, Any]] = []
+    for s in all_sleeps:
+        metadata = s.get("metadata") or {}
+        if metadata.get("mainSleep") is not True:
+            continue
+        interval = s.get("interval") or {}
+        end_day = _interval_time_to_local_date(
+            interval.get("endTime", ""),
+            interval.get("endUtcOffset"),
+            tz,
+        )
+        if end_day == target_day_str or (allow_missing_end_date and end_day is None):
+            main_sleeps.append(s)
+
+    if not main_sleeps:
+        return []
+
+    epoch_min = datetime.min.replace(tzinfo=timezone.utc)
+    anchor = (
+        main_sleeps[0]
+        if len(main_sleeps) == 1
+        else max(
+            main_sleeps,
+            key=lambda s: _parse_iso_utc((s.get("interval") or {}).get("endTime", ""))
+            or epoch_min,
+        )
+    )
+
+    if len(all_sleeps) == 1:
+        return [anchor]
+
+    anchor_interval = anchor.get("interval") or {}
+    anchor_start = _parse_iso_utc(anchor_interval.get("startTime", ""))
+    anchor_end = _parse_iso_utc(anchor_interval.get("endTime", ""))
+    if anchor_start is None or anchor_end is None or anchor_end <= anchor_start:
+        return [anchor]
+
+    candidates: list[tuple[datetime, datetime, dict[str, Any]]] = []
+    for s in all_sleeps:
+        if s is anchor:
+            continue
+        metadata = s.get("metadata") or {}
+        if metadata.get("nap") is True:
+            continue
+        interval = s.get("interval") or {}
+        if metadata.get("mainSleep") is True:
+            end_day = _interval_time_to_local_date(
+                interval.get("endTime", ""),
+                interval.get("endUtcOffset"),
+                tz,
+            )
+            if end_day == target_day_str:
+                continue
+        s_start = _parse_iso_utc(interval.get("startTime", ""))
+        s_end = _parse_iso_utc(interval.get("endTime", ""))
+        if s_start is None or s_end is None or s_end <= s_start:
+            continue
+        candidates.append((s_start, s_end, s))
+
+    cluster: list[tuple[datetime, datetime, dict[str, Any]]] = [
+        (anchor_start, anchor_end, anchor)
+    ]
+    cluster_start = anchor_start
+    cluster_end = anchor_end
+
+    while candidates:
+        best_idx = -1
+        best_key: tuple[float, float] | None = None
+        for idx, (c_start, c_end, _c_rec) in enumerate(candidates):
+            if not all(c_end <= seg_s or c_start >= seg_e for seg_s, seg_e, _ in cluster):
+                continue
+            gap_sec: float | None = None
+            if c_end <= cluster_start:
+                diff = (cluster_start - c_end).total_seconds()
+                if 0.0 <= diff <= MAX_SPLIT_SLEEP_GAP_SECONDS:
+                    gap_sec = diff
+            elif c_start >= cluster_end:
+                diff = (c_start - cluster_end).total_seconds()
+                if 0.0 <= diff <= MAX_SPLIT_SLEEP_GAP_SECONDS:
+                    gap_sec = diff
+            if gap_sec is None:
+                continue
+            dur_sec = (c_end - c_start).total_seconds()
+            cand_key = (gap_sec, -dur_sec)
+            if best_key is None or cand_key < best_key:
+                best_key = cand_key
+                best_idx = idx
+        if best_idx < 0:
+            break
+        picked = candidates.pop(best_idx)
+        cluster.append(picked)
+        if picked[0] < cluster_start:
+            cluster_start = picked[0]
+        if picked[1] > cluster_end:
+            cluster_end = picked[1]
+
+    cluster.sort(key=lambda item: item[0])
+    return [rec for _, _, rec in cluster]
+
+
+def _merge_sleep_records(records: list[dict[str, Any]], tz: ZoneInfo) -> dict[str, Any]:
+    if len(records) == 1:
+        return _parse_sleep_record(records[0], tz)
+
+    parsed_list = [_parse_sleep_record(rec, tz) for rec in records]
+    first_interval = records[0].get("interval") or {}
+    last_interval = records[-1].get("interval") or {}
+
+    bedtime = _parse_iso_to_local_hhmm(first_interval.get("startTime", ""), tz)
+    if bedtime is None:
+        bedtime = next((p["bedtime"] for p in parsed_list if p["bedtime"] is not None), None)
+
+    wake_time = _parse_iso_to_local_hhmm(last_interval.get("endTime", ""), tz)
+    if wake_time is None:
+        wake_time = next(
+            (p["wake_time"] for p in reversed(parsed_list) if p["wake_time"] is not None),
+            None,
+        )
+
+    asleep_vals: list[float] = []
+    period_vals: list[float] = []
+    for rec in records:
+        summary = rec.get("summary") or {}
+        raw_asleep = summary.get("minutesAsleep")
+        if raw_asleep is not None:
+            try:
+                asleep_vals.append(float(raw_asleep))
+            except (TypeError, ValueError):
+                pass
+        raw_period = summary.get("minutesInSleepPeriod")
+        if raw_period is not None:
+            try:
+                period_vals.append(float(raw_period))
+            except (TypeError, ValueError):
+                pass
+
+    total_asleep_min: float | None = sum(asleep_vals) if asleep_vals else None
+    hours_slept: float | None = (
+        round(total_asleep_min / 60.0, 2) if total_asleep_min is not None else None
+    )
+
+    def _sum_optional_int(key: str) -> int | None:
+        vals = [p[key] for p in parsed_list if p[key] is not None]
+        return sum(vals) if vals else None
+
+    sleep_deep_min = _sum_optional_int("sleep_deep_min")
+    sleep_rem_min = _sum_optional_int("sleep_rem_min")
+    sleep_light_min = _sum_optional_int("sleep_light_min")
+
+    total_gap_min = 0.0
+    for i in range(len(records) - 1):
+        end_i = _parse_iso_utc((records[i].get("interval") or {}).get("endTime", ""))
+        start_next = _parse_iso_utc((records[i + 1].get("interval") or {}).get("startTime", ""))
+        if end_i is not None and start_next is not None and start_next > end_i:
+            total_gap_min += (start_next - end_i).total_seconds() / 60.0
+
+    awake_vals = [p["sleep_awake_min"] for p in parsed_list if p["sleep_awake_min"] is not None]
+    sleep_awake_min: int | None = (
+        int(round(sum(awake_vals) + total_gap_min))
+        if (awake_vals or total_gap_min > 0.0)
+        else None
+    )
+
+    earliest_start_utc = _parse_iso_utc(first_interval.get("startTime", ""))
+    latest_end_utc = _parse_iso_utc(last_interval.get("endTime", ""))
+    if (
+        earliest_start_utc is not None
+        and latest_end_utc is not None
+        and latest_end_utc > earliest_start_utc
+    ):
+        span_min = (latest_end_utc - earliest_start_utc).total_seconds() / 60.0
+    elif period_vals:
+        span_min = sum(period_vals) + total_gap_min
+    else:
+        span_min = 0.0
+
+    sleep_efficiency_pct: float | None = (
+        round(total_asleep_min / span_min * 100.0, 1)
+        if (total_asleep_min is not None and span_min > 0.0)
+        else None
+    )
+
+    return {
+        "bedtime": bedtime,
+        "wake_time": wake_time,
+        "hours_slept": hours_slept,
+        "sleep_deep_min": sleep_deep_min,
+        "sleep_rem_min": sleep_rem_min,
+        "sleep_light_min": sleep_light_min,
+        "sleep_awake_min": sleep_awake_min,
+        "sleep_efficiency_pct": sleep_efficiency_pct,
+    }
+
+
 async def fetch_sleep(
     access_token: str,
     today: date,
     tz: ZoneInfo,
     client: httpx.AsyncClient,
 ) -> tuple[dict[str, Any] | None, str | None]:
+    lookback_day = today - timedelta(days=1)
     tomorrow = today + timedelta(days=1)
     url = f"{HEALTH_API_BASE}/users/me/dataTypes/sleep/dataPoints"
     sleep_filter = (
-        f'sleep.interval.civil_end_time >= "{today.isoformat()}T00:00:00" '
+        f'sleep.interval.civil_end_time >= "{lookback_day.isoformat()}T{SPLIT_SLEEP_LOOKBACK_HOUR:02d}:00:00" '
         f'AND sleep.interval.civil_end_time < "{tomorrow.isoformat()}T00:00:00"'
     )
     headers = {
@@ -278,27 +495,23 @@ async def fetch_sleep(
         return None, "Received an invalid response for sleep data. Please enter it manually."
 
     data_points = payload.get("dataPoints") or []
-    main_sleeps: list[dict[str, Any]] = []
+    all_sleeps: list[dict[str, Any]] = []
     for dp in data_points:
         if not isinstance(dp, dict):
             continue
         sleep_obj = dp.get("sleep") if isinstance(dp.get("sleep"), dict) else dp
-        metadata = sleep_obj.get("metadata") or {}
-        if metadata.get("mainSleep") is True:
-            main_sleeps.append(sleep_obj)
+        all_sleeps.append(sleep_obj)
 
-    if not main_sleeps:
+    selected = _select_overnight_sleep_records(
+        all_sleeps,
+        today.isoformat(),
+        tz,
+        allow_missing_end_date=True,
+    )
+    if not selected:
         return None, "No main sleep record found for today yet. You can enter it manually."
 
-    chosen = (
-        main_sleeps[0]
-        if len(main_sleeps) == 1
-        else max(
-            main_sleeps,
-            key=lambda s: _parse_iso_sort_key((s.get("interval") or {}).get("endTime", "")),
-        )
-    )
-    parsed = _parse_sleep_record(chosen, tz)
+    parsed = _merge_sleep_records(selected, tz)
     if (
         parsed["bedtime"] is None
         and parsed["wake_time"] is None
@@ -1428,36 +1641,36 @@ async def fetch_secondary_biometrics_for_dates(
         "sleep_efficiency_pct",
     }
     if active_keys & sleep_keys:
-        sleeps_by_date: dict[str, list[dict[str, Any]]] = {}
-        for c_start, c_end in chunks_90:
+        chunks_sleep = _build_date_chunks(dates, 89)
+        all_sleeps: list[dict[str, Any]] = []
+        seen_sleep_keys: set[tuple[str, str, str, bool]] = set()
+        for c_start, c_end in chunks_sleep:
+            lookback_start = c_start - timedelta(days=1)
             filt = (
-                f'sleep.interval.civil_end_time >= "{c_start.isoformat()}T00:00:00" '
+                f'sleep.interval.civil_end_time >= "{lookback_start.isoformat()}T{SPLIT_SLEEP_LOOKBACK_HOUR:02d}:00:00" '
                 f'AND sleep.interval.civil_end_time < "{c_end.isoformat()}T00:00:00"'
             )
             pts = await _fetch_paginated_list("sleep", filt, 25, f"sleep [{c_start}..{c_end})")
             for dp in pts:
                 s_obj = dp.get("sleep") if isinstance(dp.get("sleep"), dict) else dp
-                if (s_obj.get("metadata") or {}).get("mainSleep") is not True:
-                    continue
                 interval = s_obj.get("interval") or {}
-                day_str = _interval_time_to_local_date(
-                    interval.get("endTime", ""),
-                    interval.get("endUtcOffset"),
-                    tz,
+                metadata = s_obj.get("metadata") or {}
+                dedup_key = (
+                    str(dp.get("name") or ""),
+                    str(interval.get("startTime") or ""),
+                    str(interval.get("endTime") or ""),
+                    bool(metadata.get("mainSleep")),
                 )
-                if day_str in target_strs:
-                    sleeps_by_date.setdefault(day_str, []).append(s_obj)
+                if dedup_key in seen_sleep_keys:
+                    continue
+                seen_sleep_keys.add(dedup_key)
+                all_sleeps.append(s_obj)
 
-        for day_str, records in sleeps_by_date.items():
-            chosen = (
-                records[0]
-                if len(records) == 1
-                else max(
-                    records,
-                    key=lambda s: _parse_iso_sort_key((s.get("interval") or {}).get("endTime", "")),
-                )
-            )
-            parsed = _parse_sleep_record(chosen, tz)
+        for day_str in sorted(target_strs):
+            selected = _select_overnight_sleep_records(all_sleeps, day_str, tz)
+            if not selected:
+                continue
+            parsed = _merge_sleep_records(selected, tz)
             for int_key in ("sleep_deep_min", "sleep_rem_min", "sleep_light_min", "sleep_awake_min"):
                 if parsed[int_key] is not None:
                     _store(day_str, int_key, str(parsed[int_key]))

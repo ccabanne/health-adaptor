@@ -215,8 +215,11 @@ def test_main_activity_record_read_optimizations():
         re.S,
     )
     assert sleep_fn is not None
-    assert "for (stage in mainSleep.stages)" in sleep_fn.group(0)
-    assert "mainSleep.stages.filter" not in sleep_fn.group(0)
+    assert "for (session in mergedSessions)" in sleep_fn.group(0)
+    assert "for (stage in session.stages)" in sleep_fn.group(0)
+    assert ".stages.filter" not in sleep_fn.group(0)
+    assert "SPLIT_SLEEP_LOOKBACK_HOUR" in src
+    assert "MAX_SPLIT_SLEEP_GAP_SECONDS" in src
 
 
 def test_custom_tabs_warmup_lifecycle_and_manifest_queries():
@@ -415,3 +418,109 @@ def test_bridge_hmac_lut_and_extra_keys_match_backend_protocol(monkeypatch):
         extra=extra_json,
         sig=lut_hex,
     )
+
+
+def test_split_sleep_clustering_mirror_matches_kotlin_logic():
+    """Mirror MainActivity.readSleepSummary clustering, gap-awake, and HRV-window math."""
+    LOOKBACK_MIN = -6 * 60  # yesterday 18:00 relative to today 00:00
+    MAX_GAP_MIN = 4 * 60
+
+    def cluster_sleep(sessions: List[Tuple[str, int, int, int, int]]):
+        # Tuple: (label, start_min, end_min, asleep_min, awake_min) relative to today 00:00
+        today_sessions = [s for s in sessions if 0 <= s[2] < 24 * 60]
+        if not today_sessions:
+            return None
+        anchor = max(today_sessions, key=lambda s: s[2] - s[1])
+        remaining = [
+            s for s in sessions if s is not anchor and s[2] >= LOOKBACK_MIN and s[2] > s[1]
+        ]
+        merged = [anchor]
+        cluster_start, cluster_end = anchor[1], anchor[2]
+        while remaining:
+            best_idx = -1
+            best_key = None
+            for idx, cand in enumerate(remaining):
+                if any(cand[2] > seg[1] and cand[1] < seg[2] for seg in merged):
+                    continue
+                if cand[2] <= cluster_start:
+                    gap = cluster_start - cand[2]
+                    if not (0 <= gap <= MAX_GAP_MIN):
+                        continue
+                elif cand[1] >= cluster_end:
+                    gap = cand[1] - cluster_end
+                    if not (0 <= gap <= MAX_GAP_MIN):
+                        continue
+                else:
+                    continue
+                key = (gap, -(cand[2] - cand[1]))
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_idx = idx
+            if best_idx < 0:
+                break
+            picked = remaining.pop(best_idx)
+            merged.append(picked)
+            cluster_start = min(cluster_start, picked[1])
+            cluster_end = max(cluster_end, picked[2])
+
+        merged.sort(key=lambda s: s[1])
+        asleep = sum(s[3] for s in merged)
+        awake = sum(s[4] for s in merged)
+        for i in range(len(merged) - 1):
+            gap = merged[i + 1][1] - merged[i][2]
+            if gap > 0:
+                awake += gap
+        span = merged[-1][2] - merged[0][1]
+        return {
+            "labels": [s[0] for s in merged],
+            "hrv_start": merged[0][1],
+            "hrv_end": merged[-1][2],
+            "asleep_min": asleep,
+            "awake_min": awake,
+            "efficiency_pct": round(asleep / span * 100.0, 1),
+        }
+
+    # Same-day split: 22:34 (-86) -> 00:02 (2) and 02:07 (127) -> 05:57 (357)
+    # Plus overlapping duplicate and >4h afternoon nap (12:00 = 720)
+    same_day = cluster_sleep(
+        [
+            ("seg1", -86, 2, 85, 3),
+            ("seg2", 127, 357, 209, 21),
+            ("dup", 150, 340, 180, 10),
+            ("nap", 720, 780, 55, 5),
+        ]
+    )
+    assert same_day == {
+        "labels": ["seg1", "seg2"],
+        "hrv_start": -86,
+        "hrv_end": 357,
+        "asleep_min": 294,
+        "awake_min": 149,
+        "efficiency_pct": 66.4,
+    }
+
+    # Pre-midnight split: 22:34 (-86) -> 23:50 (-10) and 02:07 (127) -> 05:57 (357)
+    pre_midnight = cluster_sleep(
+        [
+            ("seg1", -86, -10, 70, 6),
+            ("seg2", 127, 357, 209, 21),
+        ]
+    )
+    assert pre_midnight is not None
+    assert pre_midnight["labels"] == ["seg1", "seg2"]
+    assert pre_midnight["asleep_min"] == 279
+    assert pre_midnight["awake_min"] == 164
+
+    # Post-anchor split: 22:30 (-90) -> 02:30 (150) and 04:30 (270) -> 06:30 (390)
+    post_anchor = cluster_sleep(
+        [
+            ("anchor", -90, 150, 230, 10),
+            ("seg2", 270, 390, 110, 10),
+        ]
+    )
+    assert post_anchor is not None
+    assert post_anchor["labels"] == ["anchor", "seg2"]
+    assert post_anchor["hrv_start"] == -90
+    assert post_anchor["hrv_end"] == 390
+    assert post_anchor["asleep_min"] == 340
+    assert post_anchor["awake_min"] == 140
