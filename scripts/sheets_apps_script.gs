@@ -102,7 +102,7 @@ function doPost(e) {
         return jsonResponse_({ ok: false, error: "Missing row values" });
       }
       if (Array.isArray(payload.headers) && payload.headers.length > 0) {
-        ensureHeaders_(sheet, payload.headers);
+        ensureHeaders_(sheet, payload.headers, payload.header_notes);
       }
       sheet.appendRow(payload.row);
       return jsonResponse_({ ok: true });
@@ -320,30 +320,78 @@ function installSundayTrigger() {
   Logger.log("Installed weekly Sunday 9 PM trigger for sendWeeklyDigest.");
 }
 
-function ensureHeaders_(sheet, headers) {
+function applyNotesToSpan_(sheet, startColZeroBased, notesSlice) {
+  if (!Array.isArray(notesSlice) || notesSlice.length === 0) {
+    return;
+  }
+  var range = sheet.getRange(1, startColZeroBased + 1, 1, notesSlice.length);
+  if (typeof range.setNotes === "function") {
+    range.setNotes([notesSlice]);
+  }
+}
+
+function ensureHeaders_(sheet, headers, headerNotes) {
   var width = headers.length;
+  var hasNotes = Array.isArray(headerNotes) && headerNotes.length === width;
+  var maxCols = typeof sheet.getMaxColumns === "function" ? sheet.getMaxColumns() : width;
+  if (maxCols < width && typeof sheet.insertColumnsAfter === "function") {
+    sheet.insertColumnsAfter(maxCols, width - maxCols);
+  }
   var lastRow = sheet.getLastRow();
   if (lastRow === 0) {
     sheet.getRange(1, 1, 1, width).setValues([headers]);
+    if (hasNotes) {
+      applyNotesToSpan_(sheet, 0, headerNotes);
+    }
     return;
   }
 
   var firstRow = sheet.getRange(1, 1, 1, width).getValues()[0];
-  var trimmed = firstRow.map(function (v) { return String(v).trim(); });
-
-  var matches = trimmed.length === width && headers.every(function (h, i) {
-    return trimmed[i] === h;
-  });
-  if (matches) return;
+  var trimmed = firstRow.map(function (v) { return String(v == null ? "" : v).trim(); });
 
   var allEmpty = trimmed.every(function (v) { return v === ""; });
-  if (allEmpty || trimmed[0].toLowerCase() === "date") {
+  if (allEmpty) {
     sheet.getRange(1, 1, 1, width).setValues([headers]);
+    if (hasNotes) {
+      applyNotesToSpan_(sheet, 0, headerNotes);
+    }
+    return;
+  }
+
+  if (trimmed[0].toLowerCase() === "date") {
+    var runs = [];
+    var runStart = -1;
+    for (var i = 0; i < width; i++) {
+      var isMissing = i >= trimmed.length || trimmed[i] === "";
+      if (isMissing && runStart === -1) {
+        runStart = i;
+      } else if (!isMissing && runStart !== -1) {
+        runs.push([runStart, i]);
+        runStart = -1;
+      }
+    }
+    if (runStart !== -1) {
+      runs.push([runStart, width]);
+    }
+    if (runs.length === 0) {
+      return;
+    }
+    for (var r = 0; r < runs.length; r++) {
+      var s = runs[r][0];
+      var e = runs[r][1];
+      sheet.getRange(1, s + 1, 1, e - s).setValues([headers.slice(s, e)]);
+      if (hasNotes) {
+        applyNotesToSpan_(sheet, s, headerNotes.slice(s, e));
+      }
+    }
     return;
   }
 
   sheet.insertRowBefore(1);
   sheet.getRange(1, 1, 1, width).setValues([headers]);
+  if (hasNotes) {
+    applyNotesToSpan_(sheet, 0, headerNotes);
+  }
 }
 
 function jsonResponse_(obj) {

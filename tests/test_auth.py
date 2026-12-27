@@ -205,7 +205,7 @@ def test_expired_tokens_refresh_independently_and_persist_cookie(monkeypatch):
         return False, None
 
     monkeypatch.setattr(auth, "refresh_access_token", fake_refresh)
-    monkeypatch.setattr(index.health, "fetch_biometrics", fake_biometrics)
+    monkeypatch.setattr(index.health, "fetch_core_biometrics", fake_biometrics)
     monkeypatch.setattr(index.sheets, "ensure_headers", fake_ensure_headers)
     monkeypatch.setattr(index.sheets, "check_already_logged", fake_check_logged)
 
@@ -349,7 +349,7 @@ def test_dual_expired_tokens_refresh_in_parallel(monkeypatch):
         return False, None
 
     monkeypatch.setattr(auth, "refresh_access_token", slow_refresh)
-    monkeypatch.setattr(index.health, "fetch_biometrics", fake_biometrics)
+    monkeypatch.setattr(index.health, "fetch_core_biometrics", fake_biometrics)
     monkeypatch.setattr(index.sheets, "ensure_headers", fake_ensure_headers)
     monkeypatch.setattr(index.sheets, "check_already_logged", fake_check_logged)
 

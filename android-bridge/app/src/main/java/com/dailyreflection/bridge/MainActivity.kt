@@ -23,6 +23,8 @@ import androidx.browser.customtabs.CustomTabsSession
 import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.PermissionController
 import androidx.health.connect.client.permission.HealthPermission
+import androidx.health.connect.client.records.ExerciseSessionRecord
+import androidx.health.connect.client.records.HeartRateRecord
 import androidx.health.connect.client.records.HeartRateVariabilityRmssdRecord
 import androidx.health.connect.client.records.OxygenSaturationRecord
 import androidx.health.connect.client.records.RespiratoryRateRecord
@@ -72,10 +74,17 @@ class MainActivity : ComponentActivity() {
         val efficiencyPct: String? = null,
         val deepMin: String? = null,
         val remMin: String? = null,
+        val lightMin: String? = null,
         val awakeMin: String? = null,
         val hrvStart: Instant? = null,
         val hrvEnd: Instant? = null,
         val errorMessage: String? = null,
+    )
+
+    private data class HeartRateSummary(
+        val minBpm: String? = null,
+        val avgBpm: String? = null,
+        val maxBpm: String? = null,
     )
 
     private data class HrvResult(
@@ -99,10 +108,12 @@ class MainActivity : ComponentActivity() {
 
     private val permissions = corePermissions + setOf(
         HealthPermission.getReadPermission(RestingHeartRateRecord::class),
+        HealthPermission.getReadPermission(HeartRateRecord::class),
         HealthPermission.getReadPermission(SkinTemperatureRecord::class),
         HealthPermission.getReadPermission(RespiratoryRateRecord::class),
         HealthPermission.getReadPermission(OxygenSaturationRecord::class),
         HealthPermission.getReadPermission(StepsRecord::class),
+        HealthPermission.getReadPermission(ExerciseSessionRecord::class),
     )
 
     private lateinit var statusText: TextView
@@ -451,7 +462,7 @@ class MainActivity : ComponentActivity() {
         val dayStart = today.atStartOfDay(zone).toInstant()
         val nowInstant = Instant.now()
 
-        // Wave 1 (parallel): Sleep + RHR + Steps (RHR and Steps depend only on dayStart..nowInstant)
+        // Wave 1 (parallel): Sleep + RHR + Steps + HR summary + Exercises (independent of sleep bounds)
         val sleepDeferred = async {
             readSleepSummary(client, zone, today, queryStart, queryEnd)
         }
@@ -460,6 +471,12 @@ class MainActivity : ComponentActivity() {
         }
         val stepsDeferred = async {
             readDailySteps(client, dayStart, nowInstant)
+        }
+        val hrDeferred = async {
+            readDailyHeartRateSummary(client, dayStart, nowInstant)
+        }
+        val exercisesDeferred = async {
+            readDailyExercises(client, dayStart, nowInstant)
         }
 
         val sleepSummary = sleepDeferred.await()
@@ -483,6 +500,8 @@ class MainActivity : ComponentActivity() {
         val hrvResult = hrvDeferred.await()
         val rhrBpm = rhrDeferred.await()
         val steps = stepsDeferred.await()
+        val hrSummary = hrDeferred.await()
+        val exercises = exercisesDeferred.await()
         val skinTempDeltaC = skinTempDeferred.await()
         val respRate = respDeferred.await()
         val spo2Pct = spo2Deferred.await()
@@ -491,12 +510,17 @@ class MainActivity : ComponentActivity() {
         sleepSummary.efficiencyPct?.let { extraObj.put("sleep_efficiency_pct", it) }
         sleepSummary.deepMin?.let { extraObj.put("sleep_deep_min", it) }
         sleepSummary.remMin?.let { extraObj.put("sleep_rem_min", it) }
+        sleepSummary.lightMin?.let { extraObj.put("sleep_light_min", it) }
         sleepSummary.awakeMin?.let { extraObj.put("sleep_awake_min", it) }
         rhrBpm?.let { extraObj.put("resting_hr_bpm", it) }
+        hrSummary.minBpm?.let { extraObj.put("hr_min_bpm", it) }
+        hrSummary.avgBpm?.let { extraObj.put("hr_avg_bpm", it) }
+        hrSummary.maxBpm?.let { extraObj.put("hr_max_bpm", it) }
         skinTempDeltaC?.let { extraObj.put("skin_temp_delta_c", it) }
         respRate?.let { extraObj.put("respiratory_rate", it) }
         spo2Pct?.let { extraObj.put("spo2_pct", it) }
         steps?.let { extraObj.put("steps", it) }
+        exercises?.takeIf { it.isNotBlank() }?.let { extraObj.put("exercises", it) }
 
         val dateStr = today.toString()
         val ts = (System.currentTimeMillis() / 1000L).toString()
@@ -560,6 +584,7 @@ class MainActivity : ComponentActivity() {
             var asleepSec = 0L
             var deepSec = 0L
             var remSec = 0L
+            var lightSec = 0L
             var awakeSec = 0L
             val hasStages = mainSleep.stages.isNotEmpty()
             if (hasStages) {
@@ -574,6 +599,7 @@ class MainActivity : ComponentActivity() {
                             when (stage.stage) {
                                 SleepSessionRecord.STAGE_TYPE_DEEP -> deepSec += sec
                                 SleepSessionRecord.STAGE_TYPE_REM -> remSec += sec
+                                SleepSessionRecord.STAGE_TYPE_LIGHT -> lightSec += sec
                             }
                         }
                     }
@@ -596,6 +622,7 @@ class MainActivity : ComponentActivity() {
                 efficiencyPct = efficiencyPct,
                 deepMin = if (deepSec > 0) Math.round(deepSec / 60.0).toString() else null,
                 remMin = if (remSec > 0) Math.round(remSec / 60.0).toString() else null,
+                lightMin = if (lightSec > 0) Math.round(lightSec / 60.0).toString() else null,
                 awakeMin = if (awakeSec > 0) Math.round(awakeSec / 60.0).toString() else null,
                 hrvStart = mainSleep.startTime,
                 hrvEnd = mainSleep.endTime,
@@ -772,6 +799,87 @@ class MainActivity : ComponentActivity() {
         } catch (_: Exception) {
             null
         }
+    }
+
+    private suspend fun readDailyHeartRateSummary(
+        client: HealthConnectClient,
+        dayStart: Instant,
+        nowInstant: Instant,
+    ): HeartRateSummary {
+        return try {
+            val agg = withTimeoutOrNull(OPTIONAL_QUERY_TIMEOUT_MS) {
+                client.aggregate(
+                    AggregateRequest(
+                        metrics = setOf(
+                            HeartRateRecord.BPM_MIN,
+                            HeartRateRecord.BPM_AVG,
+                            HeartRateRecord.BPM_MAX,
+                        ),
+                        timeRangeFilter = TimeRangeFilter.between(dayStart, nowInstant),
+                    )
+                )
+            } ?: return HeartRateSummary()
+            HeartRateSummary(
+                minBpm = agg[HeartRateRecord.BPM_MIN]?.takeIf { it > 0L }?.toString(),
+                avgBpm = agg[HeartRateRecord.BPM_AVG]?.takeIf { it > 0L }?.toString(),
+                maxBpm = agg[HeartRateRecord.BPM_MAX]?.takeIf { it > 0L }?.toString(),
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            HeartRateSummary()
+        }
+    }
+
+    private suspend fun readDailyExercises(
+        client: HealthConnectClient,
+        dayStart: Instant,
+        nowInstant: Instant,
+    ): String? {
+        return try {
+            val response = withTimeoutOrNull(OPTIONAL_QUERY_TIMEOUT_MS) {
+                client.readRecords(
+                    ReadRecordsRequest(
+                        recordType = ExerciseSessionRecord::class,
+                        timeRangeFilter = TimeRangeFilter.between(dayStart, nowInstant),
+                    )
+                )
+            } ?: return null
+            if (response.records.isEmpty()) return null
+            val sorted = response.records.sortedBy { it.startTime }
+            val parts = ArrayList<String>(sorted.size)
+            for (session in sorted) {
+                val label = session.title?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: formatExerciseType(session.exerciseType)
+                val sec = Duration.between(session.startTime, session.endTime).seconds
+                val mins = if (sec > 0L) Math.round(sec / 60.0) else 0L
+                parts.add(if (mins > 0L) "$label ${mins}m" else label)
+            }
+            val summary = parts.joinToString(", ")
+            if (summary.length > 200) summary.take(199).trimEnd() + "…" else summary
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun formatExerciseType(exerciseType: Int): String = when (exerciseType) {
+        ExerciseSessionRecord.EXERCISE_TYPE_WALKING -> "Walk"
+        ExerciseSessionRecord.EXERCISE_TYPE_RUNNING -> "Run"
+        ExerciseSessionRecord.EXERCISE_TYPE_BIKING -> "Bike"
+        ExerciseSessionRecord.EXERCISE_TYPE_STRENGTH_TRAINING -> "Strength"
+        ExerciseSessionRecord.EXERCISE_TYPE_HIKING -> "Hiking"
+        ExerciseSessionRecord.EXERCISE_TYPE_SWIMMING_POOL,
+        ExerciseSessionRecord.EXERCISE_TYPE_SWIMMING_OPEN_WATER -> "Swim"
+        ExerciseSessionRecord.EXERCISE_TYPE_YOGA -> "Yoga"
+        ExerciseSessionRecord.EXERCISE_TYPE_HIGH_INTENSITY_INTERVAL_TRAINING -> "HIIT"
+        ExerciseSessionRecord.EXERCISE_TYPE_ELLIPTICAL -> "Elliptical"
+        ExerciseSessionRecord.EXERCISE_TYPE_ROWING_MACHINE -> "Rowing"
+        ExerciseSessionRecord.EXERCISE_TYPE_PILATES -> "Pilates"
+        ExerciseSessionRecord.EXERCISE_TYPE_STAIR_CLIMBING -> "Stairs"
+        ExerciseSessionRecord.EXERCISE_TYPE_TENNIS -> "Tennis"
+        else -> "Workout"
     }
 
     private fun hmacSha256Hex(secret: String, data: String): String {

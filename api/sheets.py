@@ -53,7 +53,78 @@ SHEET_HEADERS: list[str] = [
     "Respiratory Rate",
     "SpO2 (%)",
     "Steps",
+    "Sleep Light (min)",
+    "Active Zone Minutes",
+    "Exercises",
+    "HR Min (bpm)",
+    "HR Avg (bpm)",
+    "HR Max (bpm)",
 ]
+
+
+def _col_index_to_letter(col_index: int) -> str:
+    letters: list[str] = []
+    n = col_index
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        letters.append(chr(ord("A") + rem))
+    return "".join(reversed(letters))
+
+
+SHEET_END_COL: str = _col_index_to_letter(len(SHEET_HEADERS))
+SHEET_FULL_RANGE: str = f"A:{SHEET_END_COL}"
+SHEET_HEADER_RANGE: str = f"A1:{SHEET_END_COL}1"
+SECONDARY_BIOMETRIC_START_COL: int = 14
+
+SHEET_HEADER_NOTES: list[str] = [
+    "Local reflection date (YYYY-MM-DD).",
+    "Bedtime from main sleep session (24-hour HH:MM local time). Sent to doctor form.",
+    "Wake time from main sleep session (24-hour HH:MM local time). Sent to doctor form.",
+    "Total time asleep from main sleep session (hours, excluding awake time). Sent to doctor form.",
+    "Overnight heart rate variability (RMSSD, ms) from main sleep. Sent to doctor form.",
+    "Self-rated anxiety level (0 = Worry Free to 5 = Severe). Sent to doctor form.",
+    "Self-rated emotional sensitivity (0 = Unaffected by Others to 5 = Extreme). Sent to doctor form.",
+    "Self-rated daily outlook (0 = Pessimistic to 10 = Optimistic). Sent to doctor form.",
+    "Self-rated mental speed and decisiveness (0 = Slow to 10 = Fast). Sent to doctor form.",
+    "Comma-separated symptoms checked today (plus optional Other text). Sent to doctor form.",
+    "Any medication or dosage change logged today. Sent to doctor form.",
+    "Free-text daily reflection notes. Sent to doctor form.",
+    "Whether the doctor's Google Form was submitted automatically (Yes) or left for pre-filled fallback (No).",
+    "ISO 8601 timestamp when this reflection row was submitted.",
+    "Daily resting heart rate in beats per minute (private sheet only).",
+    "Total deep sleep stage duration from main sleep in minutes (private sheet only).",
+    "Total REM sleep stage duration from main sleep in minutes (private sheet only).",
+    "Total awake time during the main sleep period in minutes (private sheet only).",
+    "Percentage of time in bed spent asleep: minutesAsleep / minutesInSleepPeriod × 100 (private sheet only).",
+    "Nightly wrist skin temperature deviation from personal baseline in °C (private sheet only).",
+    "Average sleeping respiratory rate in breaths per minute (private sheet only).",
+    "Average sleeping blood oxygen saturation percentage (private sheet only).",
+    "Total daily step count for the local calendar day (private sheet only).",
+    "Total light sleep stage duration from main sleep in minutes (private sheet only).",
+    "Total daily Active Zone Minutes (Fat Burn + Cardio + Peak; OAuth Google Health API only, private sheet only).",
+    "Chronological summary of logged workouts and durations for the day, capped at 200 chars (private sheet only).",
+    "Lowest daily heart rate recorded in beats per minute (private sheet only).",
+    "Average daily heart rate recorded in beats per minute (private sheet only).",
+    "Peak daily heart rate recorded in beats per minute (private sheet only).",
+]
+
+
+def _group_contiguous_indices(indices: list[int]) -> list[tuple[int, int]]:
+    """Group 0-based column indices into sorted contiguous (start, end_exclusive) spans."""
+    if not indices:
+        return []
+    ordered = sorted(set(indices))
+    spans: list[tuple[int, int]] = []
+    start = prev = ordered[0]
+    for idx in ordered[1:]:
+        if idx == prev + 1:
+            prev = idx
+            continue
+        spans.append((start, prev + 1))
+        start = prev = idx
+    spans.append((start, prev + 1))
+    return spans
+
 
 DIGEST_HEADERS: list[str] = [
     "Date",
@@ -76,6 +147,10 @@ def _extract_error_message(resp: httpx.Response) -> str:
     return f"Google Sheets returned HTTP {resp.status_code}."
 
 
+def _is_grid_limit_error(resp: httpx.Response) -> bool:
+    return resp.status_code == 400 and "exceeds grid limits" in resp.text.lower()
+
+
 async def ensure_headers(
     access_token: str,
     spreadsheet_id: str | None = None,
@@ -90,20 +165,123 @@ async def ensure_headers(
         "Authorization": f"Bearer {access_token}",
         "Content-Type": "application/json",
     }
-    range_ref = _format_range(name, "A1:W1")
+    range_ref = _format_range(name, SHEET_HEADER_RANGE)
     values_url = f"{SHEETS_API_BASE}/{sid}/values/{range_ref}"
 
-    async def _put_headers(http_client_inst: httpx.AsyncClient) -> tuple[bool, str | None]:
-        resp = await http_client_inst.put(
-            values_url,
-            headers=headers,
-            params={"valueInputOption": "USER_ENTERED"},
-            json={"values": [SHEET_HEADERS]},
+    async def _ensure_min_columns(
+        http_client_inst: httpx.AsyncClient,
+        min_cols: int,
+    ) -> tuple[bool, str | None]:
+        meta_url = f"{SHEETS_API_BASE}/{sid}"
+        meta_resp = await http_client_inst.get(
+            meta_url,
+            headers={"Authorization": headers["Authorization"]},
+            params={"fields": "sheets(properties(sheetId,title,gridProperties(columnCount)))"},
             timeout=HTTP_TIMEOUT_SECONDS,
         )
+        if meta_resp.status_code != 200:
+            logger.warning(
+                "Sheets metadata GET (columns) returned status %s: %s",
+                meta_resp.status_code,
+                meta_resp.text[:2000],
+            )
+            return False, _extract_error_message(meta_resp)
+
+        try:
+            sheets_list = meta_resp.json().get("sheets") or []
+        except ValueError:
+            return False, "Invalid response while reading Google Sheets metadata."
+
+        sheet_id: int | None = None
+        current_cols = 0
+        for entry in sheets_list:
+            props = entry.get("properties") or {}
+            if props.get("title") == name and props.get("sheetId") is not None:
+                sheet_id = props["sheetId"]
+                current_cols = int((props.get("gridProperties") or {}).get("columnCount") or 0)
+                break
+
+        if sheet_id is None:
+            return False, f"Could not find tab '{name}' in Google Sheets."
+        if current_cols >= min_cols:
+            return True, None
+
+        batch_url = f"{SHEETS_API_BASE}/{sid}:batchUpdate"
+        batch_body = {
+            "requests": [
+                {
+                    "appendDimension": {
+                        "sheetId": sheet_id,
+                        "dimension": "COLUMNS",
+                        "length": min_cols - current_cols,
+                    }
+                }
+            ]
+        }
+        batch_resp = await http_client_inst.post(
+            batch_url,
+            headers=headers,
+            json=batch_body,
+            timeout=HTTP_TIMEOUT_SECONDS,
+        )
+        if not (200 <= batch_resp.status_code < 300):
+            logger.warning(
+                "Sheets appendDimension COLUMNS returned status %s: %s",
+                batch_resp.status_code,
+                batch_resp.text[:2000],
+            )
+            return False, _extract_error_message(batch_resp)
+        return True, None
+
+    async def _write_header_columns(
+        http_client_inst: httpx.AsyncClient,
+        col_indices: list[int],
+    ) -> tuple[bool, str | None]:
+        spans = _group_contiguous_indices(col_indices)
+        if not spans:
+            return True, None
+
+        async def _send() -> httpx.Response:
+            if len(spans) == 1:
+                start, end = spans[0]
+                start_col = _col_index_to_letter(start + 1)
+                end_col = _col_index_to_letter(end)
+                span_ref = _format_range(name, f"{start_col}1:{end_col}1")
+                return await http_client_inst.put(
+                    f"{SHEETS_API_BASE}/{sid}/values/{span_ref}",
+                    headers=headers,
+                    params={"valueInputOption": "USER_ENTERED"},
+                    json={"values": [SHEET_HEADERS[start:end]]},
+                    timeout=HTTP_TIMEOUT_SECONDS,
+                )
+            data = [
+                {
+                    "range": _format_a1_range(
+                        name,
+                        f"{_col_index_to_letter(s + 1)}1:{_col_index_to_letter(e)}1",
+                    ),
+                    "values": [SHEET_HEADERS[s:e]],
+                }
+                for s, e in spans
+            ]
+            return await http_client_inst.post(
+                f"{SHEETS_API_BASE}/{sid}/values:batchUpdate",
+                headers=headers,
+                json={"valueInputOption": "USER_ENTERED", "data": data},
+                timeout=HTTP_TIMEOUT_SECONDS,
+            )
+
+        resp = await _send()
+        if _is_grid_limit_error(resp):
+            exp_ok, exp_err = await _ensure_min_columns(http_client_inst, len(SHEET_HEADERS))
+            if not exp_ok:
+                return False, exp_err
+            resp = await _send()
         if 200 <= resp.status_code < 300:
             return True, None
-        logger.warning("Sheets header PUT returned status %s: %s", resp.status_code, resp.text[:2000])
+        logger.warning(
+            "Sheets header write returned status %s: %s", resp.status_code, resp.text[:2000]
+        )
         return False, _extract_error_message(resp)
 
     async def _run(http_client_inst: httpx.AsyncClient) -> tuple[bool, str | None]:
@@ -112,6 +290,15 @@ async def ensure_headers(
             headers={"Authorization": headers["Authorization"]},
             timeout=HTTP_TIMEOUT_SECONDS,
         )
+        if _is_grid_limit_error(resp):
+            exp_ok, exp_err = await _ensure_min_columns(http_client_inst, len(SHEET_HEADERS))
+            if not exp_ok:
+                return False, exp_err
+            resp = await http_client_inst.get(
+                values_url,
+                headers={"Authorization": headers["Authorization"]},
+                timeout=HTTP_TIMEOUT_SECONDS,
+            )
         if resp.status_code != 200:
             logger.warning("Sheets header GET returned status %s: %s", resp.status_code, resp.text[:2000])
             return False, _extract_error_message(resp)
@@ -123,18 +310,22 @@ async def ensure_headers(
 
         values = payload.get("values") or []
         first_row = values[0] if values else []
+        trimmed = [str(c).strip() for c in first_row]
 
-        # Case A: Already matches exact headers
-        if [str(c).strip() for c in first_row] == SHEET_HEADERS:
-            return True, None
+        # Case B: Empty row 1 -> write all headers
+        if not first_row or all(c == "" for c in trimmed):
+            return await _write_header_columns(http_client_inst, list(range(len(SHEET_HEADERS))))
 
-        # Case B: Empty row 1 or Case C: Existing partial header starting with "Date"
-        if (
-            not first_row
-            or all(str(c).strip() == "" for c in first_row)
-            or str(first_row[0]).strip().lower() == "date"
-        ):
-            return await _put_headers(http_client_inst)
+        # Case A & C: Existing header row starting with "Date" -> fill only missing/blank columns
+        if trimmed[0].lower() == "date":
+            missing = [
+                idx
+                for idx in range(len(SHEET_HEADERS))
+                if idx >= len(trimmed) or trimmed[idx] == ""
+            ]
+            if not missing:
+                return True, None
+            return await _write_header_columns(http_client_inst, missing)
 
         # Case D: Row 1 has data; insert a blank row above it first
         meta_url = f"{SHEETS_API_BASE}/{sid}"
@@ -197,7 +388,7 @@ async def ensure_headers(
             )
             return False, _extract_error_message(batch_resp)
 
-        return await _put_headers(http_client_inst)
+        return await _write_header_columns(http_client_inst, list(range(len(SHEET_HEADERS))))
 
     import httpx
 
@@ -207,6 +398,143 @@ async def ensure_headers(
     except httpx.HTTPError as exc:
         logger.warning("Sheets ensure_headers failed: %s", exc)
         return False, f"Network error updating Google Sheets headers: {exc}"
+
+
+async def apply_header_notes(
+    access_token: str,
+    spreadsheet_id: str | None = None,
+    sheet_name: str | None = None,
+    notes: list[str] | None = None,
+    *,
+    overwrite_existing: bool = False,
+    dry_run: bool = False,
+    client: httpx.AsyncClient | None = None,
+) -> tuple[bool, list[int], str | None]:
+    """Ensure Row 1 header cells have hover notes, returning (ok, updated_col_indices, error)."""
+    sid, name = _get_sheet_config(spreadsheet_id, sheet_name)
+    if not sid:
+        return False, [], "Google Sheets SPREADSHEET_ID is not configured."
+
+    target_notes = notes if notes is not None else SHEET_HEADER_NOTES
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "Content-Type": "application/json",
+    }
+
+    async def _run(http_cli: httpx.AsyncClient) -> tuple[bool, list[int], str | None]:
+        # Use "1:1" so reading Row 1 notes never fails with "exceeds grid limits" on 26-col sheets.
+        meta_resp = await http_cli.get(
+            f"{SHEETS_API_BASE}/{sid}",
+            headers={"Authorization": headers["Authorization"]},
+            params=[
+                ("ranges", _format_a1_range(name, "1:1")),
+                (
+                    "fields",
+                    "sheets(properties(sheetId,title,gridProperties(columnCount)),data(rowData(values(note))))",
+                ),
+            ],
+            timeout=HTTP_TIMEOUT_SECONDS,
+        )
+        if meta_resp.status_code != 200:
+            logger.warning(
+                "Sheets header notes GET returned status %s: %s",
+                meta_resp.status_code,
+                meta_resp.text[:2000],
+            )
+            return False, [], _extract_error_message(meta_resp)
+
+        try:
+            sheets_list = meta_resp.json().get("sheets") or []
+        except ValueError:
+            return False, [], "Invalid response while reading Google Sheets metadata."
+
+        sheet_id: int | None = None
+        current_cols = 0
+        existing_values: list[Any] = []
+        for entry in sheets_list:
+            props = entry.get("properties") or {}
+            if props.get("title") == name and props.get("sheetId") is not None:
+                sheet_id = props["sheetId"]
+                current_cols = int((props.get("gridProperties") or {}).get("columnCount") or 0)
+                data_list = entry.get("data") or []
+                row_data = (data_list[0].get("rowData") or []) if data_list else []
+                existing_values = (row_data[0].get("values") or []) if row_data else []
+                break
+
+        if sheet_id is None:
+            return False, [], f"Could not find tab '{name}' in Google Sheets."
+
+        cols_to_update: list[int] = []
+        for idx, note in enumerate(target_notes):
+            if not note:
+                continue
+            existing_note = ""
+            if idx < len(existing_values) and isinstance(existing_values[idx], dict):
+                existing_note = str(existing_values[idx].get("note") or "")
+            if (overwrite_existing or not existing_note.strip()) and existing_note != note:
+                cols_to_update.append(idx)
+
+        if dry_run or not cols_to_update:
+            return True, cols_to_update, None
+
+        requests: list[dict[str, Any]] = []
+        if current_cols < len(target_notes):
+            requests.append(
+                {
+                    "appendDimension": {
+                        "sheetId": sheet_id,
+                        "dimension": "COLUMNS",
+                        "length": len(target_notes) - current_cols,
+                    }
+                }
+            )
+        for start_col, end_col in _group_contiguous_indices(cols_to_update):
+            requests.append(
+                {
+                    "updateCells": {
+                        "range": {
+                            "sheetId": sheet_id,
+                            "startRowIndex": 0,
+                            "endRowIndex": 1,
+                            "startColumnIndex": start_col,
+                            "endColumnIndex": end_col,
+                        },
+                        "rows": [
+                            {
+                                "values": [
+                                    {"note": target_notes[c]} for c in range(start_col, end_col)
+                                ]
+                            }
+                        ],
+                        "fields": "note",
+                    }
+                }
+            )
+
+        batch_resp = await http_cli.post(
+            f"{SHEETS_API_BASE}/{sid}:batchUpdate",
+            headers=headers,
+            json={"requests": requests},
+            timeout=HTTP_TIMEOUT_SECONDS,
+        )
+        if not (200 <= batch_resp.status_code < 300):
+            logger.warning(
+                "Sheets header notes batchUpdate returned status %s: %s",
+                batch_resp.status_code,
+                batch_resp.text[:2000],
+            )
+            return False, [], _extract_error_message(batch_resp)
+
+        return True, cols_to_update, None
+
+    import httpx
+
+    http_cli = client if client is not None else http_client.get_shared_client()
+    try:
+        return await _run(http_cli)
+    except httpx.HTTPError as exc:
+        logger.warning("Sheets apply_header_notes failed: %s", exc)
+        return False, [], f"Network error updating Google Sheets header notes: {exc}"
 
 
 def clear_row_count_hints() -> None:
@@ -375,7 +703,7 @@ async def append_reflection(
     if not sid:
         return False, "Google Sheets SPREADSHEET_ID is not configured."
 
-    range_ref = _format_range(name, "A:W")
+    range_ref = _format_range(name, SHEET_FULL_RANGE)
     url = f"{SHEETS_API_BASE}/{sid}/values/{range_ref}:append"
     headers = {
         "Authorization": f"Bearer {access_token}",
@@ -505,6 +833,7 @@ async def append_reflection_via_webhook(
         "secret": secret,
         "sheet_name": name,
         "headers": SHEET_HEADERS,
+        "header_notes": SHEET_HEADER_NOTES,
         "row": row_values,
     }
     _data, err = await _post_webhook(payload, webhook_url=webhook_url, client=client)
@@ -541,9 +870,17 @@ async def read_reflections(
     import httpx
 
     async def _fetch_full(http_cli: httpx.AsyncClient) -> tuple[list[list[str]], str | None]:
-        range_ref = _format_range(name, "A:W")
+        range_ref = _format_range(name, SHEET_FULL_RANGE)
         url = f"{SHEETS_API_BASE}/{sid}/values/{range_ref}"
         resp = await http_cli.get(url, headers=headers, timeout=HTTP_TIMEOUT_SECONDS)
+        if _is_grid_limit_error(resp):
+            escaped = name.replace("'", "''")
+            fallback_ref = quote(f"'{escaped}'", safe="")
+            resp = await http_cli.get(
+                f"{SHEETS_API_BASE}/{sid}/values/{fallback_ref}",
+                headers=headers,
+                timeout=HTTP_TIMEOUT_SECONDS,
+            )
         if resp.status_code != 200:
             logger.warning("Sheets read returned status %s: %s", resp.status_code, resp.text[:2000])
             return [], _extract_error_message(resp)
@@ -590,8 +927,8 @@ async def read_reflections(
             f"{SHEETS_API_BASE}/{sid}/values:batchGet",
             headers=headers,
             params=[
-                ("ranges", _format_a1_range(name, "A1:W1")),
-                ("ranges", _format_a1_range(name, f"A{start}:W")),
+                ("ranges", _format_a1_range(name, SHEET_HEADER_RANGE)),
+                ("ranges", _format_a1_range(name, f"A{start}:{SHEET_END_COL}")),
             ],
             timeout=HTTP_TIMEOUT_SECONDS,
         )
@@ -629,7 +966,7 @@ async def read_reflections(
             _record_row_count_hint(sid, name, actual_end)
             prefix_start = max(2, actual_end - fetch_window + 1)
             prefix_end = start - 1
-            prefix_ref = _format_range(name, f"A{prefix_start}:W{prefix_end}")
+            prefix_ref = _format_range(name, f"A{prefix_start}:{SHEET_END_COL}{prefix_end}")
             prefix_resp = await http_cli.get(
                 f"{SHEETS_API_BASE}/{sid}/values/{prefix_ref}",
                 headers=headers,
@@ -646,7 +983,7 @@ async def read_reflections(
             return None, None
 
         # Tail landed in trailing blank rows (e.g., default 1000-row grid or pre-allocated rows).
-        # Probe column A (1 column instead of 23) to locate the actual last populated row.
+        # Probe column A (1 column instead of all columns) to locate the actual last populated row.
         col_a_ref = _format_range(name, "A:A")
         col_a_resp = await http_cli.get(
             f"{SHEETS_API_BASE}/{sid}/values/{col_a_ref}",
@@ -667,7 +1004,7 @@ async def read_reflections(
 
         _record_row_count_hint(sid, name, actual_end)
         tail2_start = max(2, actual_end - fetch_window + 1)
-        tail2_ref = _format_range(name, f"A{tail2_start}:W{actual_end}")
+        tail2_ref = _format_range(name, f"A{tail2_start}:{SHEET_END_COL}{actual_end}")
         tail2_resp = await http_cli.get(
             f"{SHEETS_API_BASE}/{sid}/values/{tail2_ref}",
             headers=headers,
@@ -924,3 +1261,113 @@ async def append_digest(
     except httpx.HTTPError as exc:
         logger.warning("Digest append failed: %s", exc)
         return False, f"Network error saving digest to Google Sheets: {exc}"
+
+
+async def read_all_reflections(
+    access_token: str,
+    spreadsheet_id: str | None = None,
+    sheet_name: str | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> tuple[list[list[str]], str | None]:
+    """Read all rows from A:AC (without tail truncation) so row indices match sheet row numbers."""
+    sid, name = _get_sheet_config(spreadsheet_id, sheet_name)
+    if not sid:
+        return [], "Google Sheets SPREADSHEET_ID is not configured."
+
+    headers = {"Authorization": f"Bearer {access_token}"}
+
+    import httpx
+
+    async def _run(http_cli: httpx.AsyncClient) -> tuple[list[list[str]], str | None]:
+        range_ref = _format_range(name, SHEET_FULL_RANGE)
+        url = f"{SHEETS_API_BASE}/{sid}/values/{range_ref}"
+        resp = await http_cli.get(url, headers=headers, timeout=HTTP_TIMEOUT_SECONDS)
+        if _is_grid_limit_error(resp):
+            escaped = name.replace("'", "''")
+            fallback_ref = quote(f"'{escaped}'", safe="")
+            resp = await http_cli.get(
+                f"{SHEETS_API_BASE}/{sid}/values/{fallback_ref}",
+                headers=headers,
+                timeout=HTTP_TIMEOUT_SECONDS,
+            )
+        if resp.status_code != 200:
+            logger.warning(
+                "Sheets read_all_reflections returned status %s: %s",
+                resp.status_code,
+                resp.text[:2000],
+            )
+            return [], _extract_error_message(resp)
+        try:
+            values = resp.json().get("values") or []
+        except ValueError:
+            return [], "Invalid response while reading Google Sheets."
+        return [[str(c) for c in row] for row in values], None
+
+    http_cli = client if client is not None else http_client.get_shared_client()
+    try:
+        return await _run(http_cli)
+    except httpx.HTTPError as exc:
+        logger.warning("Sheets read_all_reflections failed: %s", exc)
+        return [], f"Network error reading Google Sheets: {exc}"
+
+
+async def batch_update_cells(
+    access_token: str,
+    updates: list[tuple[str, list[list[str]]]],
+    spreadsheet_id: str | None = None,
+    sheet_name: str | None = None,
+    client: httpx.AsyncClient | None = None,
+    chunk_size: int = 200,
+) -> tuple[bool, int, str | None]:
+    """Write multiple cell spans using values:batchUpdate, returning (ok, updated_cells, error)."""
+    if not updates:
+        return True, 0, None
+
+    sid, name = _get_sheet_config(spreadsheet_id, sheet_name)
+    if not sid:
+        return False, 0, "Google Sheets SPREADSHEET_ID is not configured."
+
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "Content-Type": "application/json",
+    }
+    step = max(1, chunk_size)
+
+    import httpx
+
+    async def _run(http_cli: httpx.AsyncClient) -> tuple[bool, int, str | None]:
+        total_updated = 0
+        for i in range(0, len(updates), step):
+            chunk = updates[i : i + step]
+            data = [
+                {"range": _format_a1_range(name, a1_cells), "values": vals}
+                for a1_cells, vals in chunk
+            ]
+            resp = await http_cli.post(
+                f"{SHEETS_API_BASE}/{sid}/values:batchUpdate",
+                headers=headers,
+                json={"valueInputOption": "USER_ENTERED", "data": data},
+                timeout=HTTP_TIMEOUT_SECONDS,
+            )
+            if not (200 <= resp.status_code < 300):
+                logger.warning(
+                    "Sheets values:batchUpdate returned status %s: %s",
+                    resp.status_code,
+                    resp.text[:2000],
+                )
+                return False, total_updated, _extract_error_message(resp)
+            fallback_count = sum(len(cell_row) for _rng, vals in chunk for cell_row in vals)
+            try:
+                resp_json = resp.json()
+                raw_total = resp_json.get("totalUpdatedCells")
+                total_updated += int(raw_total) if raw_total is not None else fallback_count
+            except (ValueError, TypeError):
+                total_updated += fallback_count
+        return True, total_updated, None
+
+    http_cli = client if client is not None else http_client.get_shared_client()
+    try:
+        return await _run(http_cli)
+    except httpx.HTTPError as exc:
+        logger.warning("Sheets batch_update_cells failed: %s", exc)
+        return False, 0, f"Network error updating Google Sheets cells: {exc}"

@@ -62,7 +62,7 @@ def test_index_renders_prefilled_biometrics_and_already_logged_banner(monkeypatc
         assert access_token == "sheets-tok-123"
         return True, None
 
-    monkeypatch.setattr(index.health, "fetch_biometrics", fake_biometrics)
+    monkeypatch.setattr(index.health, "fetch_core_biometrics", fake_biometrics)
     monkeypatch.setattr(index.sheets, "ensure_headers", fake_ensure_headers)
     monkeypatch.setattr(index.sheets, "check_already_logged", fake_check_logged)
 
@@ -75,6 +75,8 @@ def test_index_renders_prefilled_biometrics_and_already_logged_banner(monkeypatc
     assert "Already logged" in resp.text
     assert "Sleep auto-filled" in resp.text
     assert "HRV auto-filled" in resp.text
+    assert 'data-async-extra="1"' in resp.text
+    assert "/api/biometrics/extra" in resp.text
     assert "WORRY FREE" in resp.text
     assert "UNAFFECTED BY OTHERS" in resp.text
     assert "PESSIMISTIC" in resp.text
@@ -131,6 +133,12 @@ def test_submit_happy_path_direct_post(monkeypatch):
             "respiratory_rate": "14.2",
             "spo2_pct": "97.5",
             "steps": "8432",
+            "sleep_light_min": "210",
+            "active_zone_minutes": "42",
+            "exercises": "Run 30m, Yoga 20m",
+            "hr_min_bpm": "48",
+            "hr_avg_bpm": "66",
+            "hr_max_bpm": "152",
         },
     )
     assert resp.status_code == 200
@@ -138,7 +146,7 @@ def test_submit_happy_path_direct_post(monkeypatch):
     assert "Yes" in resp.text
     assert "localStorage.removeItem('dr_draft_'" in resp.text
     assert len(appended_rows) == 1
-    assert len(appended_rows[0]) == 23
+    assert len(appended_rows[0]) == 29
     assert appended_rows[0][:13] == [
         "2026-12-24",
         "23:15",
@@ -164,6 +172,12 @@ def test_submit_happy_path_direct_post(monkeypatch):
         "14.2",
         "97.5",
         "8432",
+        "210",
+        "42",
+        "Run 30m, Yoga 20m",
+        "48",
+        "66",
+        "152",
     ]
 
 
@@ -306,7 +320,7 @@ def test_index_caches_verified_headers_per_spreadsheet_and_tab(monkeypatch):
         check_calls += 1
         return False, None
 
-    monkeypatch.setattr(index.health, "fetch_biometrics", fake_biometrics)
+    monkeypatch.setattr(index.health, "fetch_core_biometrics", fake_biometrics)
     monkeypatch.setattr(index.sheets, "ensure_headers", fake_ensure_headers)
     monkeypatch.setattr(index.sheets, "check_already_logged", fake_check_logged)
 
@@ -342,7 +356,7 @@ def test_index_short_circuits_check_already_logged_when_ensure_headers_network_f
         check_called = True
         raise AssertionError("check_already_logged should be short-circuited after network error")
 
-    monkeypatch.setattr(index.health, "fetch_biometrics", fake_biometrics)
+    monkeypatch.setattr(index.health, "fetch_core_biometrics", fake_biometrics)
     monkeypatch.setattr(index.sheets, "ensure_headers", failing_ensure_headers)
     monkeypatch.setattr(index.sheets, "check_already_logged", fail_if_check_called)
 
@@ -407,7 +421,7 @@ def test_gzip_compression_on_html_and_skips_small_responses(monkeypatch):
     async def fake_check_logged(access_token, today_str, **kwargs):
         return False, None
 
-    monkeypatch.setattr(index.health, "fetch_biometrics", fake_biometrics)
+    monkeypatch.setattr(index.health, "fetch_core_biometrics", fake_biometrics)
     monkeypatch.setattr(index.sheets, "ensure_headers", fake_ensure_headers)
     monkeypatch.setattr(index.sheets, "check_already_logged", fake_check_logged)
 
@@ -434,7 +448,7 @@ def test_index_draft_autosave_debounces_and_flushes_on_lifecycle_events(monkeypa
     async def fake_check_logged(access_token, today_str, **kwargs):
         return False, None
 
-    monkeypatch.setattr(index.health, "fetch_biometrics", fake_biometrics)
+    monkeypatch.setattr(index.health, "fetch_core_biometrics", fake_biometrics)
     monkeypatch.setattr(index.sheets, "ensure_headers", fake_ensure_headers)
     monkeypatch.setattr(index.sheets, "check_already_logged", fake_check_logged)
 
@@ -491,7 +505,7 @@ def test_pure_asgi_session_middleware_replaces_base_http_and_works_with_gzip(mon
         return False, None
 
     monkeypatch.setattr(auth, "refresh_access_token", fake_refresh)
-    monkeypatch.setattr(index.health, "fetch_biometrics", fake_biometrics)
+    monkeypatch.setattr(index.health, "fetch_core_biometrics", fake_biometrics)
     monkeypatch.setattr(index.sheets, "ensure_headers", fake_ensure_headers)
     monkeypatch.setattr(index.sheets, "check_already_logged", fake_check_logged)
 
@@ -511,3 +525,172 @@ def test_pure_asgi_session_middleware_replaces_base_http_and_works_with_gzip(mon
     resp2 = client2.get("/", headers={"Accept-Encoding": "gzip"})
     assert resp2.status_code == 200
     assert "set-cookie" not in resp2.headers
+
+
+def test_api_biometrics_extra_oauth_partial_failure_and_no_store(monkeypatch):
+    client, _csrf = _authed_client(monkeypatch)
+
+    async def fake_extra(access_token, target_date=None, client=None):
+        assert access_token == "health-tok-123"
+        assert target_date is not None and target_date.isoformat() == "2026-12-24"
+        return health.ExtraBiometricsResult(
+            date_str="2026-12-24",
+            metrics={
+                "resting_hr_bpm": "56",
+                "active_zone_minutes": "42",
+                "exercises": "Run 30m",
+                "hr_min_bpm": "48",
+                "hr_avg_bpm": "64",
+                "hr_max_bpm": "148",
+            },
+            failed=["skin_temp_delta_c", "spo2_pct"],
+        )
+
+    monkeypatch.setattr(index.health, "fetch_extra_biometrics", fake_extra)
+
+    resp = client.get("/api/biometrics/extra?target_date=2026-12-24")
+    assert resp.status_code == 200
+    assert resp.headers.get("cache-control") == "no-store"
+    assert resp.json() == {
+        "date": "2026-12-24",
+        "metrics": {
+            "resting_hr_bpm": "56",
+            "active_zone_minutes": "42",
+            "exercises": "Run 30m",
+            "hr_min_bpm": "48",
+            "hr_avg_bpm": "64",
+            "hr_max_bpm": "148",
+        },
+        "failed": ["skin_temp_delta_c", "spo2_pct"],
+    }
+
+
+def test_api_biometrics_extra_invalid_date_returns_400(monkeypatch):
+    client, _csrf = _authed_client(monkeypatch)
+
+    async def fail_if_called(*args, **kwargs):
+        raise AssertionError("fetch_extra_biometrics must not run for invalid target_date")
+
+    monkeypatch.setattr(index.health, "fetch_extra_biometrics", fail_if_called)
+
+    r_fmt = client.get("/api/biometrics/extra?target_date=12/24/2026")
+    assert r_fmt.status_code == 400
+    assert "Invalid target_date format" in r_fmt.json()["error"]
+
+    r_cal = client.get("/api/biometrics/extra?target_date=2026-02-30")
+    assert r_cal.status_code == 400
+    assert "Invalid calendar date" in r_cal.json()["error"]
+
+
+def test_api_biometrics_extra_unauthenticated_and_disallowed_email_return_401_json(monkeypatch):
+    key = Fernet.generate_key().decode()
+    monkeypatch.setenv("SESSION_SECRET_KEY", key)
+    monkeypatch.setenv("OAUTH_REDIRECT_URI", "http://localhost:8000/auth/callback")
+    monkeypatch.setenv("ALLOWED_EMAIL", "owner@gmail.com")
+
+    unauth_client = TestClient(index.app, follow_redirects=False)
+    r_unauth = unauth_client.get("/api/biometrics/extra")
+    assert r_unauth.status_code == 401
+    assert r_unauth.json() == {"error": "Authentication required"}
+    assert "location" not in r_unauth.headers
+
+    now = int(time.time())
+    bad_session = {
+        "email": "intruder@gmail.com",
+        "health_access_token": "tok",
+        "health_refresh_token": "ref",
+        "health_expires_at": now + 3600,
+    }
+    bad_client = TestClient(index.app, follow_redirects=False)
+    bad_client.cookies.set(auth.COOKIE_NAME, auth.encrypt_session(bad_session))
+    r_bad = bad_client.get("/api/biometrics/extra")
+    assert r_bad.status_code == 401
+    assert r_bad.json() == {"error": "Authentication required"}
+    assert "Max-Age=0" in r_bad.headers.get("set-cookie", "")
+
+
+def test_api_biometrics_extra_bridge_mode_returns_cached_metrics_without_health_api(monkeypatch):
+    key = Fernet.generate_key().decode()
+    monkeypatch.setenv("SESSION_SECRET_KEY", key)
+    monkeypatch.setenv("OAUTH_REDIRECT_URI", "http://localhost:8000/auth/callback")
+    monkeypatch.setenv("ALLOWED_EMAIL", "owner@gmail.com")
+    monkeypatch.setenv("TIMEZONE", "America/Los_Angeles")
+
+    async def fail_health(*args, **kwargs):
+        raise AssertionError("Bridge mode must not call Google Health API")
+
+    monkeypatch.setattr(index.health, "fetch_extra_biometrics", fail_health)
+
+    session = {
+        "mode": "bridge",
+        "email": "owner@gmail.com",
+        "expires_at": int(time.time()) + 3600,
+        "bridge_biometrics": {
+            "date": "2026-12-24",
+            "sleep_light_min": "185",
+            "hr_min_bpm": "49",
+            "exercises": "Walk 40m",
+            "steps": "7200",
+            "active_zone_minutes": "",
+        },
+    }
+    client = TestClient(index.app, follow_redirects=False)
+    client.cookies.set(auth.COOKIE_NAME, auth.encrypt_session(session))
+
+    resp = client.get("/api/biometrics/extra")
+    assert resp.status_code == 200
+    assert resp.headers.get("cache-control") == "no-store"
+    assert resp.json() == {
+        "date": "2026-12-24",
+        "metrics": {
+            "sleep_light_min": "185",
+            "hr_min_bpm": "49",
+            "exercises": "Walk 40m",
+            "steps": "7200",
+        },
+        "failed": [],
+    }
+
+
+def test_api_biometrics_extra_refreshes_expired_health_token(monkeypatch):
+    key = Fernet.generate_key().decode()
+    monkeypatch.setenv("SESSION_SECRET_KEY", key)
+    monkeypatch.setenv("OAUTH_REDIRECT_URI", "http://localhost:8000/auth/callback")
+    monkeypatch.setenv("ALLOWED_EMAIL", "owner@gmail.com")
+    monkeypatch.setenv("TIMEZONE", "America/Los_Angeles")
+
+    now = int(time.time())
+    session = {
+        "email": "owner@gmail.com",
+        "health_access_token": "expired-h",
+        "health_refresh_token": "h-refresh",
+        "health_expires_at": now + 5,
+        "sheets_access_token": "valid-s",
+        "sheets_refresh_token": "s-refresh",
+        "sheets_expires_at": now + 3600,
+    }
+
+    async def fake_refresh(refresh_token, client=None):
+        assert refresh_token == "h-refresh"
+        return {"access_token": "fresh-h-token", "expires_in": 3600}
+
+    async def fake_extra(access_token, target_date=None, client=None):
+        assert access_token == "fresh-h-token"
+        return health.ExtraBiometricsResult(
+            date_str="2026-12-24",
+            metrics={"steps": "9001"},
+            failed=[],
+        )
+
+    monkeypatch.setattr(auth, "refresh_access_token", fake_refresh)
+    monkeypatch.setattr(index.health, "fetch_extra_biometrics", fake_extra)
+
+    client = TestClient(index.app, follow_redirects=False)
+    client.cookies.set(auth.COOKIE_NAME, auth.encrypt_session(session))
+    resp = client.get("/api/biometrics/extra?target_date=2026-12-24")
+    assert resp.status_code == 200
+    assert resp.json() == {"date": "2026-12-24", "metrics": {"steps": "9001"}, "failed": []}
+    assert auth.COOKIE_NAME in resp.cookies
+    updated = auth.decrypt_session(resp.cookies[auth.COOKIE_NAME])
+    assert updated["health_access_token"] == "fresh-h-token"
+    assert updated["sheets_access_token"] == "valid-s"

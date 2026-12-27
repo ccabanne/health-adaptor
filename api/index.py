@@ -11,7 +11,7 @@ import secrets
 import sys
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date as _date, datetime, timedelta
 from pathlib import Path
 from typing import Any, AsyncIterator, List, Optional
 
@@ -280,6 +280,12 @@ EXTRA_METRIC_KEYS: tuple[str, ...] = (
     "respiratory_rate",
     "spo2_pct",
     "steps",
+    "sleep_light_min",
+    "active_zone_minutes",
+    "exercises",
+    "hr_min_bpm",
+    "hr_avg_bpm",
+    "hr_max_bpm",
 )
 
 EXTRA_METRIC_LABELS: dict[str, str] = {
@@ -292,6 +298,12 @@ EXTRA_METRIC_LABELS: dict[str, str] = {
     "respiratory_rate": "Respiratory Rate",
     "spo2_pct": "SpO2 (%)",
     "steps": "Steps",
+    "sleep_light_min": "Sleep Light (min)",
+    "active_zone_minutes": "Active Zone Minutes",
+    "exercises": "Exercises",
+    "hr_min_bpm": "HR Min (bpm)",
+    "hr_avg_bpm": "HR Avg (bpm)",
+    "hr_max_bpm": "HR Max (bpm)",
 }
 
 
@@ -529,8 +541,10 @@ async def bridge_entry(
             if isinstance(parsed_extra, dict):
                 for key in EXTRA_METRIC_KEYS:
                     val = parsed_extra.get(key)
-                    if val is not None and str(val).strip() != "":
-                        extra_data[key] = str(val).strip()
+                    if val is not None:
+                        cleaned_val = str(val).strip()
+                        if cleaned_val:
+                            extra_data[key] = cleaned_val[:200]
         except ValueError:
             pass
 
@@ -550,6 +564,65 @@ async def bridge_entry(
     response = RedirectResponse(url="/", status_code=303)
     auth.set_session_cookie(response, session_data)
     return response
+
+
+@app.get("/api/biometrics/extra")
+async def api_biometrics_extra(
+    request: Request,
+    target_date: Optional[str] = None,
+) -> JSONResponse:
+    try:
+        session = await auth.get_valid_health_session(request)
+    except auth.AuthRedirectError as exc:
+        resp = JSONResponse({"error": "Authentication required"}, status_code=401)
+        if exc.clear_cookie:
+            auth.clear_session_cookie(resp)
+        return resp
+
+    parsed_date: Optional[_date] = None
+    if target_date is not None and target_date.strip() != "":
+        raw_date = target_date.strip()
+        if not _DATE_RE.match(raw_date):
+            return JSONResponse(
+                {"error": "Invalid target_date format (expected YYYY-MM-DD)."},
+                status_code=400,
+            )
+        try:
+            parsed_date = _date.fromisoformat(raw_date)
+        except ValueError:
+            return JSONResponse(
+                {"error": "Invalid calendar date for target_date."},
+                status_code=400,
+            )
+
+    health_mod = _get_submodule("health")
+    if session.get("mode") == "bridge":
+        bio = session.get("bridge_biometrics") or {}
+        fallback_date = (
+            parsed_date.isoformat()
+            if parsed_date is not None
+            else health_mod.get_local_date()[0].isoformat()
+        )
+        metrics = {
+            k: str(bio.get(k, "")).strip()[:200]
+            for k in EXTRA_METRIC_KEYS
+            if str(bio.get(k, "")).strip()
+        }
+        return JSONResponse(
+            {"date": bio.get("date") or fallback_date, "metrics": metrics, "failed": []},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    shared_client = _get_submodule("http_client").get_shared_client()
+    extra_res = await health_mod.fetch_extra_biometrics(
+        session["health_access_token"],
+        target_date=parsed_date,
+        client=shared_client,
+    )
+    return JSONResponse(
+        {"date": extra_res.date_str, "metrics": extra_res.metrics, "failed": extra_res.failed},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -656,7 +729,7 @@ async def index(
             return already, sheet_warnings_inner
 
         biometrics, (already_logged, sheet_warnings) = await asyncio.gather(
-            health_mod.fetch_biometrics(
+            health_mod.fetch_core_biometrics(
                 session["health_access_token"],
                 target_date=today,
                 client=shared_client,
@@ -685,20 +758,27 @@ async def index(
         "notes": "",
     }
 
-    if session.get("mode") == "bridge":
+    is_bridge = session.get("mode") == "bridge"
+    if is_bridge:
         bio = session.get("bridge_biometrics") or {}
-        extra_metrics = {key: str(bio.get(key, "")).strip() for key in EXTRA_METRIC_KEYS}
+        extra_metrics = {key: str(bio.get(key, "")).strip()[:200] for key in EXTRA_METRIC_KEYS}
     else:
         extra_metrics = {
-            "resting_hr_bpm": str(biometrics.resting_hr_bpm) if biometrics.resting_hr_bpm is not None else "",
+            "resting_hr_bpm": "",
             "sleep_deep_min": str(biometrics.sleep_deep_min) if biometrics.sleep_deep_min is not None else "",
             "sleep_rem_min": str(biometrics.sleep_rem_min) if biometrics.sleep_rem_min is not None else "",
             "sleep_awake_min": str(biometrics.sleep_awake_min) if biometrics.sleep_awake_min is not None else "",
             "sleep_efficiency_pct": f"{biometrics.sleep_efficiency_pct:.1f}" if biometrics.sleep_efficiency_pct is not None else "",
-            "skin_temp_delta_c": f"{biometrics.skin_temp_delta_c:.2f}" if biometrics.skin_temp_delta_c is not None else "",
-            "respiratory_rate": f"{biometrics.respiratory_rate:.1f}" if biometrics.respiratory_rate is not None else "",
-            "spo2_pct": f"{biometrics.spo2_pct:.1f}" if biometrics.spo2_pct is not None else "",
-            "steps": str(biometrics.steps) if biometrics.steps is not None else "",
+            "skin_temp_delta_c": "",
+            "respiratory_rate": "",
+            "spo2_pct": "",
+            "steps": "",
+            "sleep_light_min": str(biometrics.sleep_light_min) if biometrics.sleep_light_min is not None else "",
+            "active_zone_minutes": "",
+            "exercises": "",
+            "hr_min_bpm": "",
+            "hr_avg_bpm": "",
+            "hr_max_bpm": "",
         }
     extra_metrics_count = sum(1 for v in extra_metrics.values() if v)
 
@@ -719,6 +799,7 @@ async def index(
             "extra_metrics": extra_metrics,
             "extra_metric_labels": EXTRA_METRIC_LABELS,
             "extra_metrics_count": extra_metrics_count,
+            "async_extra_metrics": not is_bridge,
         },
     )
 
@@ -851,6 +932,12 @@ async def submit(
     respiratory_rate: str = Form(""),
     spo2_pct: str = Form(""),
     steps: str = Form(""),
+    sleep_light_min: str = Form(""),
+    active_zone_minutes: str = Form(""),
+    exercises: str = Form(""),
+    hr_min_bpm: str = Form(""),
+    hr_avg_bpm: str = Form(""),
+    hr_max_bpm: str = Form(""),
     session: dict[str, Any] = Depends(auth.get_valid_sheets_session),
 ) -> HTMLResponse:
     if not auth.verify_csrf_token(session["email"], csrf_token):
@@ -869,6 +956,12 @@ async def submit(
         "respiratory_rate": respiratory_rate.strip(),
         "spo2_pct": spo2_pct.strip(),
         "steps": steps.strip(),
+        "sleep_light_min": sleep_light_min.strip(),
+        "active_zone_minutes": active_zone_minutes.strip(),
+        "exercises": exercises.strip()[:200],
+        "hr_min_bpm": hr_min_bpm.strip(),
+        "hr_avg_bpm": hr_avg_bpm.strip(),
+        "hr_max_bpm": hr_max_bpm.strip(),
     }
     extra_metrics_count = sum(1 for v in extra_metrics.values() if v)
 
@@ -907,6 +1000,7 @@ async def submit(
                 "extra_metrics": extra_metrics,
                 "extra_metric_labels": EXTRA_METRIC_LABELS,
                 "extra_metrics_count": extra_metrics_count,
+                "async_extra_metrics": False,
             },
             status_code=422,
         )

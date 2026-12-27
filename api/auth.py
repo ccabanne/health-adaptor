@@ -468,3 +468,7 @@ async def get_valid_session(request: Request) -> dict[str, Any]:
 
 async def get_valid_sheets_session(request: Request) -> dict[str, Any]:
     return await validate_session(request, require_health=False, require_sheets=True)
+
+
+async def get_valid_health_session(request: Request) -> dict[str, Any]:
+    return await validate_session(request, require_health=True, require_sheets=False)

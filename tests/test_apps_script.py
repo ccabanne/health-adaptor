@@ -420,3 +420,131 @@ console.log(JSON.stringify(results));
     assert "Quota exceeded" in fin["res"]["email_error"]
     assert fin["res"]["digest_archived"] is True
     assert fin["digests"] == [["Date", "Type"], ["2026-12-24", "weekly_sunday"]]
+
+
+def test_apps_script_ensure_headers_expands_columns_past_z():
+    from api import sheets
+
+    harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const gsCode = fs.readFileSync(process.argv[process.argv.length - 1], "utf8");
+
+let maxCols = 26;
+let setValuesCalls = 0;
+let setNotesCalls = 0;
+const inserted = [];
+const rows = [["Date", "Custom Col 2"]];
+const notes = [[]];
+
+const sheet1 = {
+  getLastRow() { return rows.length; },
+  getLastColumn() { return rows[0].length; },
+  getMaxColumns() { return maxCols; },
+  insertColumnsAfter(afterPos, numCols) {
+    inserted.push({ afterPos, numCols });
+    maxCols += numCols;
+  },
+  getRange(r, c, nr, nc) {
+    if (c + nc - 1 > maxCols) {
+      throw new Error(`Range exceeds grid limits. Max columns: ${maxCols}`);
+    }
+    return {
+      getValues() {
+        const out = [];
+        for (let i = 0; i < nr; i++) {
+          const row = rows[r - 1 + i] || [];
+          const slice = [];
+          for (let j = 0; j < nc; j++) slice.push(row[c - 1 + j] === undefined ? "" : row[c - 1 + j]);
+          out.push(slice);
+        }
+        return out;
+      },
+      setValues(vals) {
+        setValuesCalls++;
+        for (let i = 0; i < vals.length; i++) {
+          const idx = r - 1 + i;
+          if (!rows[idx]) rows[idx] = [];
+          for (let j = 0; j < vals[i].length; j++) rows[idx][c - 1 + j] = vals[i][j];
+        }
+      },
+      setNotes(vals) {
+        setNotesCalls++;
+        for (let i = 0; i < vals.length; i++) {
+          const idx = r - 1 + i;
+          if (!notes[idx]) notes[idx] = [];
+          for (let j = 0; j < vals[i].length; j++) notes[idx][c - 1 + j] = vals[i][j];
+        }
+      },
+    };
+  },
+  appendRow(r) { rows.push(r); },
+  insertRowBefore(idx) { rows.splice(idx - 1, 0, []); },
+};
+
+const ss = {
+  getSheetByName(n) { return n === "Sheet1" ? sheet1 : null; },
+  getSheets() { return [sheet1]; },
+};
+const sandbox = {
+  SpreadsheetApp: { getActiveSpreadsheet: () => ss },
+  PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => k === "WEBHOOK_SECRET" ? "sec" : null }) },
+  ContentService: {
+    MimeType: { JSON: "json" },
+    createTextOutput: (t) => ({ _t: t, setMimeType() { return this; }, getContent() { return this._t; } }),
+  },
+  MailApp: { sendEmail() {} },
+  UrlFetchApp: { fetch() {} },
+  Logger: { log() {} },
+  ScriptApp: {},
+};
+const ctx = vm.createContext(sandbox);
+vm.runInContext(gsCode, ctx);
+
+const headers = """ + json.dumps(sheets.SHEET_HEADERS) + r""";
+const headerNotes = """ + json.dumps(sheets.SHEET_HEADER_NOTES) + r""";
+const row = headers.map((h, idx) => idx === 0 ? "2026-12-27" : "v" + idx);
+const res = JSON.parse(ctx.doPost({
+  postData: { contents: JSON.stringify({ action: "append", secret: "sec", sheet_name: "Sheet1", headers, header_notes: headerNotes, row }) },
+}).getContent());
+
+const afterFirstSetValues = setValuesCalls;
+const afterFirstSetNotes = setNotesCalls;
+
+// Second append with all 29 non-empty custom labels performs 0 setValues and 0 setNotes calls
+rows[0][1] = "Still Custom 2";
+rows[0][28] = "Custom Max HR";
+const res2 = JSON.parse(ctx.doPost({
+  postData: { contents: JSON.stringify({ action: "append", secret: "sec", sheet_name: "Sheet1", headers, header_notes: headerNotes, row }) },
+}).getContent());
+
+console.log(JSON.stringify({
+  res,
+  res2,
+  maxCols,
+  inserted,
+  headerRow: rows[0],
+  notesRow: notes[0],
+  rowCount: rows.length,
+  afterFirstSetValues,
+  afterFirstSetNotes,
+  secondSetValues: setValuesCalls - afterFirstSetValues,
+  secondSetNotes: setNotesCalls - afterFirstSetNotes,
+}));
+"""
+    out = _run_node_harness(harness)
+    assert out["res"] == {"ok": True}
+    assert out["res2"] == {"ok": True}
+    assert out["maxCols"] == len(sheets.SHEET_HEADERS)
+    assert out["inserted"] == [{"afterPos": 26, "numCols": 3}]
+    assert out["headerRow"][:2] == ["Date", "Still Custom 2"]
+    assert out["headerRow"][2:28] == sheets.SHEET_HEADERS[2:28]
+    assert out["headerRow"][28] == "Custom Max HR"
+    assert out["notesRow"][:2] == [None, None]
+    assert out["notesRow"][2:] == sheets.SHEET_HEADER_NOTES[2:]
+    assert out["afterFirstSetValues"] == 1
+    assert out["afterFirstSetNotes"] == 1
+    assert out["secondSetValues"] == 0
+    assert out["secondSetNotes"] == 0
+    assert out["rowCount"] == 3
+

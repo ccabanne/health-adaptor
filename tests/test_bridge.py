@@ -124,7 +124,8 @@ def test_bridge_index_skips_health_api_and_uses_webhook(monkeypatch):
         webhook_called_with.append(today_str)
         return True, None
 
-    monkeypatch.setattr(index.health, "fetch_biometrics", fail_health)
+    monkeypatch.setattr(index.health, "fetch_core_biometrics", fail_health)
+    monkeypatch.setattr(index.health, "fetch_extra_biometrics", fail_health)
     monkeypatch.setattr(index.sheets, "check_already_logged_via_webhook", fake_check_webhook)
 
     session = {
@@ -152,6 +153,7 @@ def test_bridge_index_skips_health_api_and_uses_webhook(monkeypatch):
     assert "Sleep auto-filled" in resp.text
     assert "HRV auto-filled" in resp.text
     assert "Already logged" in resp.text
+    assert 'data-async-extra="0"' in resp.text
 
 
 def test_bridge_submit_appends_via_webhook(monkeypatch):
@@ -204,7 +206,7 @@ def test_bridge_submit_appends_via_webhook(monkeypatch):
     assert "Saved to Google Sheets:" in resp.text
     assert "Yes" in resp.text
     assert len(appended_rows) == 1
-    assert len(appended_rows[0]) == 23
+    assert len(appended_rows[0]) == 29
     assert appended_rows[0][12] == "Yes"
 
 
@@ -213,7 +215,19 @@ def test_bridge_entry_with_extra_metrics_verifies_hmac(monkeypatch):
     client = TestClient(index.app, follow_redirects=False)
 
     ts = str(int(time.time()))
-    extra = json.dumps({"resting_hr_bpm": "57", "steps": "9120"}, separators=(",", ":"))
+    long_exercises = "Walk 30m, " * 30
+    extra = json.dumps(
+        {
+            "resting_hr_bpm": "57",
+            "steps": "9120",
+            "sleep_light_min": "215",
+            "hr_min_bpm": "49",
+            "hr_avg_bpm": "68",
+            "hr_max_bpm": "142",
+            "exercises": long_exercises,
+        },
+        separators=(",", ":"),
+    )
     sig = auth.compute_bridge_signature(
         ts=ts,
         date_str="2026-12-24",
@@ -232,6 +246,11 @@ def test_bridge_entry_with_extra_metrics_verifies_hmac(monkeypatch):
     session = auth.decrypt_session(resp.cookies.get(auth.COOKIE_NAME))
     assert session["bridge_biometrics"]["resting_hr_bpm"] == "57"
     assert session["bridge_biometrics"]["steps"] == "9120"
+    assert session["bridge_biometrics"]["sleep_light_min"] == "215"
+    assert session["bridge_biometrics"]["hr_min_bpm"] == "49"
+    assert session["bridge_biometrics"]["hr_avg_bpm"] == "68"
+    assert session["bridge_biometrics"]["hr_max_bpm"] == "142"
+    assert len(session["bridge_biometrics"]["exercises"]) == 200
 
 
 def test_sheets_webhook_follows_apps_script_302_redirect():

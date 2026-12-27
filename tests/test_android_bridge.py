@@ -130,12 +130,14 @@ def test_main_activity_collapses_queries_into_two_parallel_waves_and_no_dup_sdk_
     body = collect_fn.group(1)
     assert "= coroutineScope {" in body
 
-    # Wave 1 launches Sleep, RHR, Steps concurrently BEFORE awaiting sleepDeferred
+    # Wave 1 launches Sleep, RHR, Steps, HR summary, and Exercises concurrently BEFORE awaiting sleepDeferred
     sleep_await_idx = body.index("sleepDeferred.await()")
     wave1 = body[:sleep_await_idx]
     assert "sleepDeferred = async {" in wave1
     assert "rhrDeferred = async {" in wave1
     assert "stepsDeferred = async {" in wave1
+    assert "hrDeferred = async {" in wave1
+    assert "exercisesDeferred = async {" in wave1
 
     # Wave 2 launches HRV, SkinTemp, Resp, SpO2 concurrently BEFORE awaiting rhr/steps
     after_sleep = body[sleep_await_idx:]
@@ -152,7 +154,7 @@ def test_main_activity_per_query_timeouts_and_cancellation_safety():
     assert "PRIMARY_QUERY_TIMEOUT_MS = 5_000L" in src
     assert "OPTIONAL_QUERY_TIMEOUT_MS = 2_000L" in src
 
-    # Every one of the 7 Health Connect helper functions wraps its query in withTimeoutOrNull
+    # Every one of the 9 Health Connect helper functions wraps its query in withTimeoutOrNull
     # AND rethrows CancellationException so timeouts & lifecycle cancellation are never swallowed.
     primary_helpers = ["readSleepSummary", "readMedianHrv"]
     optional_helpers = [
@@ -161,6 +163,8 @@ def test_main_activity_per_query_timeouts_and_cancellation_safety():
         "readMeanRespiratoryRate",
         "readMeanSpo2",
         "readDailySteps",
+        "readDailyHeartRateSummary",
+        "readDailyExercises",
     ]
     for fn in primary_helpers:
         match = re.search(rf"private suspend fun {fn}\(.*?(?=\n    private )", src, re.S)
@@ -238,6 +242,13 @@ def test_custom_tabs_warmup_lifecycle_and_manifest_queries():
     ]
     assert "android.support.customtabs.action.CustomTabsService" in actions
 
+    declared_perms = {
+        el.attrib.get(f"{android_ns}name")
+        for el in root.findall("./uses-permission")
+    }
+    assert "android.permission.health.READ_HEART_RATE" in declared_perms
+    assert "android.permission.health.READ_EXERCISE" in declared_perms
+
 
 def test_appcompat_removed_material_theme_and_release_r8_enabled():
     build_gradle = APP_BUILD_GRADLE.read_text(encoding="utf-8")
@@ -279,15 +290,17 @@ def test_single_pass_sleep_stage_math_matches_legacy_four_pass():
 
     def legacy_four_pass(
         total_sec: int, stages: List[Tuple[int, int]]
-    ) -> Tuple[int, Optional[int], Optional[int], Optional[int]]:
+    ) -> Tuple[int, Optional[int], Optional[int], Optional[int], Optional[int]]:
         if not stages:
-            return total_sec, None, None, None
+            return total_sec, None, None, None, None
         asleep = sum(sec for st, sec in stages if st not in AWAKE_STAGES)
+        light = sum(sec for st, sec in stages if st == STAGE_LIGHT)
         deep = sum(sec for st, sec in stages if st == STAGE_DEEP)
         rem = sum(sec for st, sec in stages if st == STAGE_REM)
         awake = sum(sec for st, sec in stages if st in AWAKE_STAGES)
         return (
             asleep,
+            round(light / 60.0) if light > 0 else None,
             round(deep / 60.0) if deep > 0 else None,
             round(rem / 60.0) if rem > 0 else None,
             round(awake / 60.0) if awake > 0 else None,
@@ -295,8 +308,9 @@ def test_single_pass_sleep_stage_math_matches_legacy_four_pass():
 
     def single_pass(
         total_sec: int, stages: List[Tuple[int, int]]
-    ) -> Tuple[int, Optional[int], Optional[int], Optional[int]]:
+    ) -> Tuple[int, Optional[int], Optional[int], Optional[int], Optional[int]]:
         asleep_sec = 0
+        light_sec = 0
         deep_sec = 0
         rem_sec = 0
         awake_sec = 0
@@ -305,13 +319,16 @@ def test_single_pass_sleep_stage_math_matches_legacy_four_pass():
                 awake_sec += sec
             else:
                 asleep_sec += sec
-                if st == STAGE_DEEP:
+                if st == STAGE_LIGHT:
+                    light_sec += sec
+                elif st == STAGE_DEEP:
                     deep_sec += sec
                 elif st == STAGE_REM:
                     rem_sec += sec
         asleep = asleep_sec if stages else total_sec
         return (
             asleep,
+            round(light_sec / 60.0) if light_sec > 0 else None,
             round(deep_sec / 60.0) if deep_sec > 0 else None,
             round(rem_sec / 60.0) if rem_sec > 0 else None,
             round(awake_sec / 60.0) if awake_sec > 0 else None,
@@ -336,24 +353,30 @@ def test_single_pass_sleep_stage_math_matches_legacy_four_pass():
     ]
     for total_sec, stages in cases:
         assert single_pass(total_sec, stages) == legacy_four_pass(total_sec, stages)
+    assert single_pass(*cases[2])[1] == 180
 
 
 def test_bridge_hmac_lut_and_extra_keys_match_backend_protocol(monkeypatch):
-    """Ensure the Kotlin HEX_CHARS HMAC and all 9 extra keys stay compatible with api.auth."""
+    """Ensure the Kotlin HEX_CHARS HMAC and all 14 supported extra keys stay compatible with api.auth."""
     secret = "bridge-secret-xyz"
     monkeypatch.setenv("BRIDGE_API_KEY", secret)
 
     src = MAIN_ACTIVITY_KT.read_text(encoding="utf-8")
     expected_extra_keys = [
         "sleep_efficiency_pct",
+        "sleep_light_min",
         "sleep_deep_min",
         "sleep_rem_min",
         "sleep_awake_min",
         "resting_hr_bpm",
+        "hr_min_bpm",
+        "hr_avg_bpm",
+        "hr_max_bpm",
         "skin_temp_delta_c",
         "respiratory_rate",
         "spo2_pct",
         "steps",
+        "exercises",
     ]
     for key in expected_extra_keys:
         assert f'"{key}"' in src
@@ -363,14 +386,19 @@ def test_bridge_hmac_lut_and_extra_keys_match_backend_protocol(monkeypatch):
     ts = str(int(time.time()))
     extra_dict: Dict[str, str] = {
         "sleep_efficiency_pct": "92.5",
+        "sleep_light_min": "180",
         "sleep_deep_min": "90",
         "sleep_rem_min": "105",
         "sleep_awake_min": "30",
         "resting_hr_bpm": "54",
+        "hr_min_bpm": "48",
+        "hr_avg_bpm": "64",
+        "hr_max_bpm": "142",
         "skin_temp_delta_c": "-0.12",
         "respiratory_rate": "14.2",
         "spo2_pct": "97.4",
         "steps": "4120",
+        "exercises": "Run 30m",
     }
     extra_json = json.dumps(extra_dict, separators=(",", ":"))
     canonical = f"{ts}|2026-12-25|23:10|06:55|7.25|52.4|{extra_json}"

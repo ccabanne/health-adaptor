@@ -48,6 +48,7 @@
 </div>
 {% endif %}
 
+{% set async_extra = async_extra_metrics | default(false) %}
 <section class="card biometrics-card" aria-label="Biometrics status">
   <div class="status-row">
     <div class="badges">
@@ -65,10 +66,13 @@
     </div>
     <a href="/" class="btn btn-secondary">Refresh Biometrics</a>
   </div>
-  {% if extra_metrics_count %}
-  <details class="extra-metrics-details">
-    <summary>Sheet-only biometrics captured ({{ extra_metrics_count }})</summary>
-    <dl class="extra-metrics-grid">
+  <div id="extra-metrics-status-row" class="extra-status-row"{% if not async_extra %} hidden{% endif %}>
+    <span id="extra-metrics-status" role="status" aria-live="polite">{% if async_extra %}Loading resting HR, vitals &amp; activity…{% endif %}</span>
+    <button type="button" id="retry-extra-btn" class="btn btn-text extra-retry-btn" hidden>Retry</button>
+  </div>
+  <details class="extra-metrics-details" id="extra-metrics-details"{% if not extra_metrics_count %} hidden{% endif %}>
+    <summary id="extra-metrics-summary">Sheet-only biometrics captured ({{ extra_metrics_count }})</summary>
+    <dl class="extra-metrics-grid" id="extra-metrics-grid">
       {% for key, val in extra_metrics.items() %}
       {% if val %}
       <div>
@@ -79,10 +83,9 @@
       {% endfor %}
     </dl>
   </details>
-  {% endif %}
 </section>
 
-<form id="reflection-form" method="POST" action="/submit" aria-labelledby="form-heading" data-has-server-errors="{{ '1' if errors else '0' }}">
+<form id="reflection-form" method="POST" action="/submit" aria-labelledby="form-heading" data-has-server-errors="{{ '1' if errors else '0' }}" data-async-extra="{{ '1' if async_extra else '0' }}" data-extra-date="{{ date_str }}">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
   {% for key, val in extra_metrics.items() %}
   <input type="hidden" name="{{ key }}" value="{{ val }}">
@@ -486,6 +489,7 @@
 {% endblock %}
 
 {% block scripts %}
+<script type="application/json" id="extra-metric-labels-data">{{ extra_metric_labels | tojson }}</script>
 <script>
   (() => {
     const form = document.getElementById('reflection-form');
@@ -796,9 +800,148 @@
       }, 0);
     });
 
-    form.addEventListener('submit', () => {
+    const labelsEl = document.getElementById('extra-metric-labels-data');
+    let extraMetricLabels = {};
+    try {
+      extraMetricLabels = JSON.parse((labelsEl && labelsEl.textContent) || '{}');
+    } catch {}
+    const extraStatusRow = document.getElementById('extra-metrics-status-row');
+    const extraStatusEl = document.getElementById('extra-metrics-status');
+    const retryExtraBtn = document.getElementById('retry-extra-btn');
+    const extraDetailsEl = document.getElementById('extra-metrics-details');
+    const extraSummaryEl = document.getElementById('extra-metrics-summary');
+    const extraGridEl = document.getElementById('extra-metrics-grid');
+    const extraDate = form.dataset.extraDate || (dateInput && dateInput.value) || '';
+
+    let extraLoadController = null;
+    let extraLoadInFlight = false;
+    let extraLoadPromise = null;
+    let submittingAfterExtraWait = false;
+
+    const renderExtraMetrics = () => {
+      if (!extraGridEl || !extraSummaryEl || !extraDetailsEl) return;
+      const keys = Object.keys(extraMetricLabels);
+      const frag = document.createDocumentFragment();
+      let count = 0;
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        const input = form.querySelector(`input[type="hidden"][name="${key}"]`);
+        const val = input ? String(input.value || '').trim() : '';
+        if (!val) continue;
+        count++;
+        const wrap = document.createElement('div');
+        const dt = document.createElement('dt');
+        dt.textContent = extraMetricLabels[key];
+        const dd = document.createElement('dd');
+        dd.textContent = val;
+        wrap.append(dt, dd);
+        frag.append(wrap);
+      }
+      extraGridEl.textContent = '';
+      extraGridEl.append(frag);
+      extraSummaryEl.textContent = `Sheet-only biometrics captured (${count})`;
+      extraDetailsEl.hidden = count === 0;
+    };
+
+    const loadExtraBiometrics = () => {
+      if (!extraStatusRow || !extraStatusEl || !retryExtraBtn) return null;
+      if (extraLoadController) extraLoadController.abort();
+      const controller = new AbortController();
+      extraLoadController = controller;
+      extraLoadInFlight = true;
+      extraStatusRow.hidden = false;
+      extraStatusEl.classList.remove('extra-status-warn');
+      extraStatusEl.textContent = 'Loading resting HR, vitals & activity…';
+      retryExtraBtn.hidden = true;
+
+      const timeoutId = setTimeout(() => controller.abort(), 15000);
+      const url = `/api/biometrics/extra?target_date=${encodeURIComponent(extraDate)}`;
+      const task = (async () => {
+        try {
+          const resp = await fetch(url, {
+            credentials: 'same-origin',
+            headers: { Accept: 'application/json' },
+            signal: controller.signal,
+          });
+          if (controller !== extraLoadController) return;
+          if (resp.status === 401) {
+            extraStatusEl.classList.add('extra-status-warn');
+            extraStatusEl.textContent = 'Session expired while loading extra biometrics.';
+            retryExtraBtn.hidden = false;
+            extraStatusRow.hidden = false;
+            return;
+          }
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          const data = await resp.json();
+          if (controller !== extraLoadController) return;
+          const metrics = data && typeof data.metrics === 'object' && data.metrics ? data.metrics : {};
+          Object.keys(metrics).forEach((key) => {
+            if (!Object.prototype.hasOwnProperty.call(extraMetricLabels, key)) return;
+            const rawVal = metrics[key];
+            if (rawVal === undefined || rawVal === null) return;
+            const trimmed = String(rawVal).trim();
+            if (!trimmed) return;
+            const input = form.querySelector(`input[type="hidden"][name="${key}"]`);
+            if (input) input.value = trimmed;
+          });
+          renderExtraMetrics();
+          const failed = Array.isArray(data && data.failed) ? data.failed : [];
+          if (failed.length > 0) {
+            extraStatusEl.classList.add('extra-status-warn');
+            extraStatusEl.textContent = `Could not load: ${failed.join(', ')}`;
+            retryExtraBtn.hidden = false;
+            extraStatusRow.hidden = false;
+          } else {
+            extraStatusEl.classList.remove('extra-status-warn');
+            extraStatusEl.textContent = '';
+            retryExtraBtn.hidden = true;
+            extraStatusRow.hidden = true;
+          }
+        } catch {
+          if (controller !== extraLoadController) return;
+          extraStatusEl.classList.add('extra-status-warn');
+          extraStatusEl.textContent = 'Could not load extra biometrics. Click Retry to try again.';
+          retryExtraBtn.hidden = false;
+          extraStatusRow.hidden = false;
+        } finally {
+          clearTimeout(timeoutId);
+          if (controller === extraLoadController) {
+            extraLoadInFlight = false;
+          }
+        }
+      })();
+      extraLoadPromise = task;
+      return task;
+    };
+
+    if (retryExtraBtn) {
+      retryExtraBtn.addEventListener('click', () => {
+        loadExtraBiometrics();
+      });
+    }
+    if (form.dataset.asyncExtra === '1') {
+      loadExtraBiometrics();
+    }
+
+    form.addEventListener('submit', async (e) => {
       flushDraft();
-      if (form.checkValidity() && submitBtn) {
+      if (!form.checkValidity()) return;
+      if (extraLoadInFlight && extraLoadPromise && !submittingAfterExtraWait) {
+        e.preventDefault();
+        if (submitBtn) {
+          submitBtn.disabled = true;
+          submitBtn.textContent = 'Finishing biometrics…';
+        }
+        await Promise.race([
+          extraLoadPromise,
+          new Promise((resolve) => setTimeout(resolve, 5000)),
+        ]);
+        submittingAfterExtraWait = true;
+        if (submitBtn) submitBtn.textContent = 'Submitting...';
+        form.submit();
+        return;
+      }
+      if (submitBtn) {
         submitBtn.disabled = true;
         submitBtn.textContent = 'Submitting...';
       }

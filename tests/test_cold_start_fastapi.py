@@ -294,6 +294,7 @@ def test_compiled_templates_up_to_date_and_byte_for_byte_identical():
             "extra_metrics": {k: ("56" if k == "resting_hr_bpm" else "") for k in index.EXTRA_METRIC_KEYS},
             "extra_metric_labels": index.EXTRA_METRIC_LABELS,
             "extra_metrics_count": 1,
+            "async_extra_metrics": True,
         },
         "insights.html": {
             "email": "owner@gmail.com",

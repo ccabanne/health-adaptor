@@ -6,7 +6,7 @@ A lightweight, single-user personal health & reflection web app deployed on **Ve
 
 1. **Reduce daily friction** by auto-filling overnight biometrics (Sleep, HRV, and long-term vitals) into a mobile-friendly form styled after the doctor's Google Form.
 2. **Submit cleanly to the doctor's Google Form** (`direct_post`, with automatic `prefill_link` fallback if the form requires sign-in).
-3. **Archive a richer private history in Google Sheets** (23 columns: the 12 doctor-form fields + submission metadata + 9 long-term biometric columns that stay private to the sheet).
+3. **Archive a richer private history in Google Sheets** (29 columns: the 12 doctor-form fields + submission metadata + 15 long-term biometric columns that stay private to the sheet).
 4. **Surface longitudinal trends** with deterministic 7-day vs. 30-day rolling stats, on-demand LLM trend summaries (`gemini-4-neon` by default), and an automated **Sunday 9 PM** email digest archived to a `Digests` tab.
 
 ---
@@ -54,7 +54,7 @@ flowchart LR
 Two authentication modes share the same UI and stateless Fernet-encrypted `dr_session` cookie (no database or Redis required):
 
 - **Desktop OAuth mode:** Authenticates via Google OAuth 2.0 in two isolated steps (locked to `ALLOWED_EMAIL`).
-- **Android Bridge mode (zero-OAuth):** The companion Kotlin app reads Sleep, HRV, Resting HR, Skin Temp, Respiratory Rate, SpO2, and Steps directly from Health Connect on-device, signs the payload with HMAC-SHA256 (`BRIDGE_API_KEY`), and opens `/bridge` in a Chrome Custom Tab. Combined with the Google Apps Script webhook, this avoids the 7-day Google Cloud Testing-mode token expiry completely.
+- **Android Bridge mode (zero-OAuth):** The companion Kotlin app reads Sleep (including Light/Deep/REM/Awake stages), HRV, Heart Rate (min/avg/max), Resting HR, Skin Temp, Respiratory Rate, SpO2, Steps, and Exercises directly from Health Connect on-device (Active Zone Minutes is OAuth-only), signs the payload with HMAC-SHA256 (`BRIDGE_API_KEY`), and opens `/bridge` in a Chrome Custom Tab. Combined with the Google Apps Script webhook, this avoids the 7-day Google Cloud Testing-mode token expiry completely.
 
 ---
 
@@ -66,7 +66,7 @@ health-adaptor/
 │   ├── __init__.py
 │   ├── index.py          # FastAPI entrypoint, routes, middleware, validation
 │   ├── auth.py           # Dual-token Google OAuth, Fernet cookies, CSRF, bridge HMAC
-│   ├── health.py         # Google Health API v4 client (Sleep stages, HRV, vitals, Steps)
+│   ├── health.py         # Google Health API v4 client (Sleep stages, HRV, vitals, HR, AZM, Exercises, Steps)
 │   ├── sheets.py         # Google Sheets API v4 + Apps Script webhook helpers
 │   ├── forms.py          # Doctor Google Form POST + pre-filled URL builder
 │   └── insights.py       # 7d/30d stats engine, multi-provider LLM client, HTML email builder
@@ -76,6 +76,7 @@ health-adaptor/
 │   ├── success.html      # Confirmation summary & pre-fill fallback button
 │   └── insights.html     # 7d vs 30d table, on-demand AI summary & Digests archive toggle
 ├── scripts/
+│   ├── backfill_sheet.py       # Local CLI to add Row 1 notes and backfill blank O:AC biometrics
 │   ├── inspect_form.py         # CLI to extract entry.<ID> keys from a Google Form URL
 │   └── sheets_apps_script.gs   # Copy-paste Apps Script webhook + Sunday trigger
 ├── android-bridge/             # Minimal Kotlin Health Connect bridge app (compileSdk 36)
@@ -105,9 +106,10 @@ health-adaptor/
 
 | Method & Path | Purpose |
 | :--- | :--- |
-| `GET /` | Loads pre-populated Daily Reflection form (OAuth or Bridge mode). |
-| `POST /submit` | Validates input (CSRF-protected), submits to Doctor's Form, appends 23-column row to Google Sheets. |
-| `GET /insights` | Displays deterministic 7-day vs. 30-day averages, bedtime/wake consistency, symptoms, and medication changes. |
+| `GET /` | Loads pre-populated Daily Reflection form (core Sleep + HRV in OAuth mode, or full payload in Bridge mode). |
+| `GET /api/biometrics/extra` | Asynchronously fetches the 8 secondary Google Health endpoints with an 8s timeout + retry and explicit failure reporting (or returns cached Bridge extras). |
+| `POST /submit` | Validates input (CSRF-protected), submits to Doctor's Form, appends 29-column row (`A:AC`) to Google Sheets. |
+| `GET /insights` | Displays deterministic 7-day vs. 30-day averages, bedtime/wake consistency, symptoms, medication changes, and recent workouts. |
 | `POST /insights/generate` | Runs the configured LLM over the stats + recent notes; optionally saves to `Digests` tab. |
 | `POST /api/digest/weekly` | `Bearer <DIGEST_CRON_SECRET>` endpoint called by Apps Script on Sunday nights; emails digest and archives to `Digests`. |
 | `GET /bridge` | Verifies HMAC-signed biometrics from the Android app, sets encrypted session cookie, redirects to `/`. |
@@ -120,18 +122,18 @@ health-adaptor/
 
 ## Google Sheet Schema
 
-### Main tab (`SHEET_NAME`, e.g., `Sheet1`) — Columns `A:W` (23 columns)
+### Main tab (`SHEET_NAME`, e.g., `Sheet1`) — Columns `A:AC` (29 columns)
 
-Row 1 headers are created/upgraded automatically by `ensure_headers()` (and by the Apps Script webhook).
+Row 1 headers and grid width (expanding past the default 26 columns `Z` → `AC` automatically) are created/upgraded by `ensure_headers()` (and by the Apps Script webhook), which **only adds missing or blank columns** and preserves existing customized Row 1 header text. Hover cell notes describing each column are defined in `SHEET_HEADER_NOTES`.
 
 - **Sent to Doctor's Form & Sheet (`A:L`):**
   `Date` · `To Bed (last night)` · `Out of Bed` · `Sleep Hrs` · `HRV` · `Anxiety` · `Sensitivity` · `Outlook` · `Mental Speed or Decisiveness` · `Symptoms` · `Medication Change Today` · `Notes`
 - **Metadata (`M:N`):**
   `Doctor Submitted` · `Submitted At`
-- **Private Sheet-only biometrics (`O:W`):**
-  `Resting HR (bpm)` · `Sleep Deep (min)` · `Sleep REM (min)` · `Sleep Awake (min)` · `Sleep Efficiency (%)` · `Skin Temp Delta (°C)` · `Respiratory Rate` · `SpO2 (%)` · `Steps`
+- **Private Sheet-only biometrics (`O:AC`):**
+  `Resting HR (bpm)` · `Sleep Deep (min)` · `Sleep REM (min)` · `Sleep Awake (min)` · `Sleep Efficiency (%)` · `Skin Temp Delta (°C)` · `Respiratory Rate` · `SpO2 (%)` · `Steps` · `Sleep Light (min)` · `Active Zone Minutes` *(OAuth-only)* · `Exercises` · `HR Min (bpm)` · `HR Avg (bpm)` · `HR Max (bpm)`
 
-*(Note: Fitbit's proprietary **Daily Readiness** and **Sleep Score** are not exposed by either Google Health API v4 or Android Health Connect.)*
+*(Note: Fitbit's proprietary **Daily Readiness** and **Sleep Score** are not exposed by either Google Health API v4 or Android Health Connect. Android Health Connect also does not expose Active Zone Minutes.)*
 
 ### Archive tab (`DIGEST_SHEET_NAME`, default `Digests`) — Columns `A:F`
 
@@ -181,6 +183,19 @@ uv pip install --python .venv/bin/python -r requirements-dev.txt
 
 - **Remember:** `uvicorn --reload` does **not** reload `.env` changes—restart the server after editing `.env`.
 - **Inspecting a Google Form:** `.venv/bin/python scripts/inspect_form.py "<GOOGLE_FORM_VIEWFORM_URL>"` prints question titles, types, `entry.<ID>` keys, and `_hour`/`_minute` or `_year`/`_month`/`_day` split hints.
+
+### Backfilling Existing Rows & Row 1 Hover Notes
+
+```bash
+# Dry run (default): preview missing Row 1 headers, hover notes, and blank O:AC cells
+.venv/bin/python scripts/backfill_sheet.py
+
+# Apply missing Row 1 headers, hover notes, and blank secondary biometric cells
+.venv/bin/python scripts/backfill_sheet.py --apply
+
+# Only add missing Row 1 headers and hover notes (skips Google Health API)
+.venv/bin/python scripts/backfill_sheet.py --notes-only --apply
+```
 
 ---
 

@@ -908,3 +908,77 @@ def test_insights_page_places_styles_in_head_not_body(monkeypatch):
     assert ".stats-table" in head_html
     assert ".sparkline" in head_html
     assert "<style" not in body_html
+
+
+def test_insights_includes_new_biometric_metrics_and_workouts(monkeypatch):
+    rows_29 = [
+        sheets.SHEET_HEADERS,
+        [
+            "2026-12-01", "23:30", "07:00", "7.0", "42.0", "3", "2", "5", "6",
+            "Fatigue", "None", "Morning jog", "Yes", "2026-12-01T20:10:00-08:00",
+            "60", "65", "80", "20", "92.0", "0.30", "15.0", "97.0", "6200",
+            "210", "25", "Run 30m", "50", "68", "150",
+        ],
+        [
+            "2026-12-23", "23:30", "07:00", "7.5", "48.0", "2", "1", "7", "7",
+            "", "None", "Strength day", "Yes", "2026-12-23T20:10:00-08:00",
+            "57", "75", "95", "10", "96.5", "-0.05", "14.1", "97.8", "9100",
+            "240", "45", "Weights 45m, Walk 20m", "47", "65", "140",
+        ],
+        [
+            "2026-12-24", "00:00", "08:00", "8.0", "50.0", "1", "1", "8", "8",
+            "", "None", "Rest day", "Yes", "2026-12-24T20:10:00-08:00",
+            "55", "85", "105", "8", "98.0", "-0.10", "13.8", "98.0", "10200",
+            "270", "35", "", "45", "61", "128",
+        ],
+    ]
+    entries = insights.parse_sheet_rows(rows_29)
+    stats = insights.compute_trend_stats(entries, today=date(2026, 12, 24), include_sparklines=True)
+    by_key = {m.key: m for m in stats.metrics}
+
+    assert by_key["sleep_light_min"].avg_7d == 255
+    assert by_key["sleep_light_min"].avg_30d == 240
+    assert by_key["sleep_light_min"].sparkline_svg.startswith("<svg")
+    assert by_key["active_zone_minutes"].avg_7d == 40
+    assert by_key["active_zone_minutes"].avg_30d == 35
+    assert by_key["hr_min_bpm"].avg_7d == 46
+    assert by_key["hr_min_bpm"].avg_30d == 47
+    assert by_key["hr_avg_bpm"].avg_7d == 63
+    assert by_key["hr_avg_bpm"].avg_30d == 65
+    assert by_key["hr_max_bpm"].avg_7d == 134
+    assert by_key["hr_max_bpm"].avg_30d == 139
+
+    expected_exercises = [
+        {"date": "2026-12-01", "exercises": "Run 30m"},
+        {"date": "2026-12-23", "exercises": "Weights 45m, Walk 20m"},
+    ]
+    assert stats.exercises_30d == expected_exercises
+    snapshot = stats.to_snapshot_dict()
+    assert snapshot["exercises_30d"] == expected_exercises
+    for key in ("sleep_light_min", "active_zone_minutes", "hr_min_bpm", "hr_avg_bpm", "hr_max_bpm"):
+        assert key in snapshot["metrics"]
+
+    _sys_p, usr_p = insights.build_insights_prompt(stats, entries)
+    assert "azm=45" in usr_p
+    assert "ex=[Weights 45m, Walk 20m]" in usr_p
+    assert "azm=35" in usr_p
+    assert "2026-12-24 | " in usr_p
+
+    client, _csrf = _setup_env(monkeypatch)
+    index.clear_recent_rows_cache()
+
+    async def fake_read(limit=60, **kwargs):
+        return rows_29, None
+
+    monkeypatch.setattr(index.sheets, "read_reflections_via_webhook", fake_read)
+    resp = client.get("/insights")
+    assert resp.status_code == 200
+    assert "Workouts (30d)" in resp.text
+    assert "Weights 45m, Walk 20m" in resp.text
+    assert "Run 30m" in resp.text
+    assert "Light Sleep" in resp.text
+    assert "Active Zone Min" in resp.text
+    assert "HR Min" in resp.text
+    assert "HR Avg" in resp.text
+    assert "HR Max" in resp.text
+    index.clear_recent_rows_cache()

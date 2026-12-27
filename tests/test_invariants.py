@@ -51,6 +51,14 @@ def test_sheet_headers_and_insights_mapping_stay_in_sync():
             f"Extra metric {extra_key!r} missing display label in EXTRA_METRIC_LABELS"
         )
 
+    assert len(sheets.SHEET_HEADER_NOTES) == len(sheets.SHEET_HEADERS)
+    assert all(isinstance(note, str) and note.strip() for note in sheets.SHEET_HEADER_NOTES)
+    assert (
+        len(sheets.SHEET_HEADERS) - sheets.SECONDARY_BIOMETRIC_START_COL
+        == len(index.EXTRA_METRIC_KEYS)
+    )
+    assert health.SECONDARY_BIOMETRIC_KEYS == index.EXTRA_METRIC_KEYS
+
 
 def test_submit_row_round_trips_losslessly_through_insights_parser(monkeypatch):
     _base_env(monkeypatch)
@@ -104,6 +112,12 @@ def test_submit_row_round_trips_losslessly_through_insights_parser(monkeypatch):
         "respiratory_rate": "14.1",
         "spo2_pct": "98.0",
         "steps": "9321",
+        "sleep_light_min": "210",
+        "active_zone_minutes": "38",
+        "exercises": "Walk 30m, Strength 45m",
+        "hr_min_bpm": "48",
+        "hr_avg_bpm": "66",
+        "hr_max_bpm": "145",
     }
     resp = client.post("/submit", data=payload)
     assert resp.status_code == 200
@@ -352,6 +366,14 @@ def test_health_filters_obey_v4_syntax_rules():
     assert " OR " not in sleep_filter
     assert int(sleep_req.url.params["pageSize"]) <= 25
 
+    exercise_req = next(r for r in requests_seen if "/exercise/dataPoints" in r.url.path)
+    exercise_filter = exercise_req.url.params["filter"]
+    assert "exercise.interval.civil_start_time >=" in exercise_filter
+    assert "exercise.interval.civil_start_time <" in exercise_filter
+    assert " AND " in exercise_filter
+    assert " OR " not in exercise_filter
+    assert int(exercise_req.url.params["pageSize"]) <= 25
+
     for req in requests_seen:
         if "filter" in req.url.params:
             prefix = req.url.params["filter"].split(".", 1)[0]
@@ -467,7 +489,7 @@ def test_ensure_headers_never_overwrites_existing_data_even_on_sheet_id_zero():
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.raw_path.decode("utf-8")
-        if request.method == "GET" and "A1%3AW1" in path:
+        if request.method == "GET" and f"A1%3A{sheets.SHEET_END_COL}1" in path:
             sequence.append("GET_ROW1")
             return httpx.Response(200, json={"values": [["2026-12-25", "23:00"]]})
         if request.method == "GET":

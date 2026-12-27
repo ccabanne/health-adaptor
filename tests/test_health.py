@@ -47,6 +47,11 @@ def test_fetch_biometrics_filters_main_sleep_and_converts_timezone():
                                         "endTime": "2026-12-24T11:30:00Z",
                                         "type": "REM",
                                     },
+                                    {
+                                        "startTime": "2026-12-24T11:30:00Z",
+                                        "endTime": "2026-12-24T14:50:00Z",
+                                        "type": "LIGHT",
+                                    },
                                 ],
                                 # Protobuf int64 serialized as string
                                 "summary": {
@@ -107,6 +112,55 @@ def test_fetch_biometrics_filters_main_sleep_and_converts_timezone():
                 200,
                 json={"rollupDataPoints": [{"steps": {"countSum": "8432"}}]},
             )
+        if "active-zone-minutes/dataPoints:dailyRollUp" in request.url.path:
+            return httpx.Response(
+                200,
+                json={
+                    "rollupDataPoints": [
+                        {
+                            "activeZoneMinutes": {
+                                "sumInFatBurnHeartZone": "18",
+                                "sumInCardioHeartZone": "12",
+                                "sumInPeakHeartZone": "4",
+                            }
+                        }
+                    ]
+                },
+            )
+        if "heart-rate/dataPoints:dailyRollUp" in request.url.path:
+            return httpx.Response(
+                200,
+                json={
+                    "rollupDataPoints": [
+                        {
+                            "heartRate": {
+                                "beatsPerMinuteMin": 47.4,
+                                "beatsPerMinuteAvg": 67.6,
+                                "beatsPerMinuteMax": 148.2,
+                            }
+                        }
+                    ]
+                },
+            )
+        if "exercise/dataPoints" in request.url.path:
+            return httpx.Response(
+                200,
+                json={
+                    "dataPoints": [
+                        {
+                            "exercise": {
+                                "exerciseType": "RUNNING",
+                                "displayName": "Morning Run",
+                                "activeDuration": "1800s",
+                                "interval": {
+                                    "startTime": "2026-12-24T16:00:00Z",
+                                    "endTime": "2026-12-24T16:35:00Z",
+                                },
+                            }
+                        }
+                    ]
+                },
+            )
         return httpx.Response(404)
 
     transport = httpx.MockTransport(handler)
@@ -128,6 +182,7 @@ def test_fetch_biometrics_filters_main_sleep_and_converts_timezone():
     assert result.hrv_ms == 45.7
     assert result.sleep_deep_min == 75
     assert result.sleep_rem_min == 90
+    assert result.sleep_light_min == 200
     assert result.sleep_awake_min == 10
     assert result.sleep_efficiency_pct == 97.8
     assert result.resting_hr_bpm == 58
@@ -135,6 +190,11 @@ def test_fetch_biometrics_filters_main_sleep_and_converts_timezone():
     assert result.respiratory_rate == 14.2
     assert result.spo2_pct == 97.5
     assert result.steps == 8432
+    assert result.active_zone_minutes == 34
+    assert result.hr_min_bpm == 47
+    assert result.hr_avg_bpm == 68
+    assert result.hr_max_bpm == 148
+    assert result.exercises == "Morning Run 30m"
     assert result.sleep_autofilled is True
     assert result.hrv_autofilled is True
     assert result.warnings == []
@@ -259,9 +319,10 @@ def test_fetch_sleep_filters_irrelevant_stage_types_before_timestamp_parsing(mon
     stages = [
         {"startTime": "2026-12-24T08:00:00Z", "endTime": "2026-12-24T08:30:00Z", "type": "DEEP"},
         {"startTime": "2026-12-24T09:00:00Z", "endTime": "2026-12-24T09:45:00Z", "type": "REM"},
-        {"startTime": "2026-12-24T10:00:00Z", "endTime": "2026-12-24T10:10:00Z", "type": "AWAKE"},
+        {"startTime": "2026-12-24T09:45:00Z", "endTime": "2026-12-24T10:10:00Z", "type": "LIGHT"},
+        {"startTime": "2026-12-24T10:10:00Z", "endTime": "2026-12-24T10:20:00Z", "type": "AWAKE"},
     ] + [
-        {"startTime": "2026-12-24T11:00:00Z", "endTime": "2026-12-24T11:05:00Z", "type": "LIGHT"}
+        {"startTime": "2026-12-24T11:00:00Z", "endTime": "2026-12-24T11:05:00Z", "type": "UNKNOWN"}
         for _ in range(500)
     ]
 
@@ -299,6 +360,190 @@ def test_fetch_sleep_filters_irrelevant_stage_types_before_timestamp_parsing(mon
     assert data is not None
     assert data["sleep_deep_min"] == 30
     assert data["sleep_rem_min"] == 45
+    assert data["sleep_light_min"] == 25
     assert data["sleep_awake_min"] == 10
-    # Only DEEP + REM timestamps parsed (2 stages * 2 endpoints = 4); 500 LIGHT + 1 AWAKE skipped!
-    assert parse_calls == 4
+    # Only DEEP + REM + LIGHT timestamps parsed (3 stages * 2 endpoints = 6); 500 UNKNOWN + 1 AWAKE skipped!
+    assert parse_calls == 6
+
+
+def test_fetch_core_biometrics_only_queries_sleep_and_hrv():
+    seen_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.path)
+        if "sleep/dataPoints" in request.url.path:
+            return httpx.Response(
+                200,
+                json={
+                    "dataPoints": [
+                        {
+                            "sleep": {
+                                "interval": {
+                                    "startTime": "2026-12-24T07:00:00Z",
+                                    "endTime": "2026-12-24T15:00:00Z",
+                                },
+                                "summary": {"minutesAsleep": "460", "minutesInSleepPeriod": "480"},
+                                "stages": [
+                                    {
+                                        "startTime": "2026-12-24T08:00:00Z",
+                                        "endTime": "2026-12-24T11:30:00Z",
+                                        "type": "LIGHT",
+                                    }
+                                ],
+                                "metadata": {"mainSleep": True},
+                            }
+                        }
+                    ]
+                },
+            )
+        if "daily-heart-rate-variability" in request.url.path:
+            return httpx.Response(
+                200,
+                json={
+                    "dataPoints": [
+                        {
+                            "dailyHeartRateVariability": {
+                                "averageHeartRateVariabilityMilliseconds": 51.2
+                            }
+                        }
+                    ]
+                },
+            )
+        raise AssertionError(f"Unexpected endpoint queried by fetch_core_biometrics: {request.url.path}")
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await health.fetch_core_biometrics(
+                "tok", tz_name="UTC", target_date=date(2026, 12, 24), client=client
+            )
+
+    res = asyncio.run(_run())
+    assert len(seen_paths) == 2
+    assert any("sleep/dataPoints" in p for p in seen_paths)
+    assert any("daily-heart-rate-variability" in p for p in seen_paths)
+    assert res.sleep_autofilled is True
+    assert res.hrv_autofilled is True
+    assert res.sleep_light_min == 210
+    assert res.hrv_ms == 51.2
+
+
+def test_fetch_extra_biometrics_parses_all_8_endpoints_and_truncates_exercises():
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if "daily-resting-heart-rate" in path:
+            return httpx.Response(200, json={"dataPoints": [{"dailyRestingHeartRate": {"beatsPerMinute": 54.6}}]})
+        if "daily-sleep-temperature-derivations" in path:
+            return httpx.Response(
+                200,
+                json={"dataPoints": [{"dailySleepTemperatureDerivations": {"nightlyTemperatureCelsius": 33.1, "baselineTemperatureCelsius": 33.25}}]},
+            )
+        if "daily-respiratory-rate" in path:
+            return httpx.Response(200, json={"dataPoints": [{"dailyRespiratoryRate": {"breathsPerMinute": 13.84}}]})
+        if "daily-oxygen-saturation" in path:
+            return httpx.Response(200, json={"dataPoints": [{"dailyOxygenSaturation": {"averagePercentage": 98.12}}]})
+        if "steps/dataPoints:dailyRollUp" in path:
+            return httpx.Response(200, json={"rollupDataPoints": [{"steps": {"countSum": "10450"}}]})
+        if "active-zone-minutes/dataPoints:dailyRollUp" in path:
+            return httpx.Response(
+                200,
+                json={"rollupDataPoints": [{"activeZoneMinutes": {"sumInFatBurnHeartZone": "25", "sumInCardioHeartZone": "10"}}]},
+            )
+        if "heart-rate/dataPoints:dailyRollUp" in path:
+            return httpx.Response(
+                200,
+                json={"rollupDataPoints": [{"heartRate": {"beatsPerMinuteMin": 45.2, "beatsPerMinuteAvg": 64.7, "beatsPerMinuteMax": 152.9}}]},
+            )
+        if "exercise/dataPoints" in path:
+            return httpx.Response(
+                200,
+                json={
+                    "dataPoints": [
+                        {
+                            "exercise": {
+                                "exerciseType": "STRENGTH_TRAINING",
+                                "interval": {
+                                    "startTime": "2026-12-24T19:00:00Z",
+                                    "endTime": "2026-12-24T19:45:00Z",
+                                },
+                            }
+                        },
+                        {
+                            "exercise": {
+                                "exerciseType": "WALKING",
+                                "displayName": "Long Neighborhood Walk " + "X" * 160,
+                                "activeDuration": "1800s",
+                                "interval": {
+                                    "startTime": "2026-12-24T14:00:00Z",
+                                    "endTime": "2026-12-24T14:30:00Z",
+                                },
+                            }
+                        },
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await health.fetch_extra_biometrics(
+                "tok", tz_name="UTC", target_date=date(2026, 12, 24), client=client
+            )
+
+    res = asyncio.run(_run())
+    assert res.date_str == "2026-12-24"
+    assert res.failed == []
+    assert res.metrics["resting_hr_bpm"] == "55"
+    assert res.metrics["skin_temp_delta_c"] == "-0.15"
+    assert res.metrics["respiratory_rate"] == "13.8"
+    assert res.metrics["spo2_pct"] == "98.1"
+    assert res.metrics["steps"] == "10450"
+    assert res.metrics["active_zone_minutes"] == "35"
+    assert res.metrics["hr_min_bpm"] == "45"
+    assert res.metrics["hr_avg_bpm"] == "65"
+    assert res.metrics["hr_max_bpm"] == "153"
+    # Earlier walk sorted before later strength session and capped cleanly at 200 chars with ellipsis
+    assert res.metrics["exercises"].startswith("Long Neighborhood Walk ")
+    assert len(res.metrics["exercises"]) == 200
+    assert res.metrics["exercises"].endswith("…")
+
+
+def test_fetch_extra_biometrics_retries_transient_error_and_reports_persistent_failures(monkeypatch):
+    monkeypatch.setattr(health, "EXTRA_METRIC_RETRY_DELAY_SECONDS", 0.0)
+    attempts: dict[str, int] = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        attempts[path] = attempts.get(path, 0) + 1
+        # Transient 500 on first attempt for resting HR -> succeeds on retry
+        if "daily-resting-heart-rate" in path:
+            if attempts[path] == 1:
+                return httpx.Response(500, text="Temporary glitch")
+            return httpx.Response(200, json={"dataPoints": [{"dailyRestingHeartRate": {"beatsPerMinute": 56}}]})
+        # Persistent 500 for steps -> listed in failed
+        if "steps/dataPoints:dailyRollUp" in path:
+            return httpx.Response(500, text="Still down")
+        # Persistent timeout for exercises -> listed in failed
+        if "exercise/dataPoints" in path:
+            await asyncio.sleep(0.5)
+            return httpx.Response(200, json={"dataPoints": []})
+        # Clean empty 200 for all others -> NOT listed in failed
+        return httpx.Response(200, json={"dataPoints": [], "rollupDataPoints": []})
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await health.fetch_extra_biometrics(
+                "tok",
+                tz_name="UTC",
+                target_date=date(2026, 12, 24),
+                client=client,
+                timeout=0.05,
+                retries=1,
+            )
+
+    res = asyncio.run(_run())
+    assert res.metrics == {"resting_hr_bpm": "56"}
+    assert "Resting HR" not in res.failed
+    assert res.failed == ["Steps", "Exercises"]
+    assert attempts["/v4/users/me/dataTypes/daily-resting-heart-rate/dataPoints"] == 2
+    assert attempts["/v4/users/me/dataTypes/steps/dataPoints:dailyRollUp"] == 2
+

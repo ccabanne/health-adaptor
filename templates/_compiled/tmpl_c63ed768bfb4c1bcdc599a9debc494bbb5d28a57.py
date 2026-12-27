@@ -198,9 +198,9 @@ def block_content(context, missing=missing):
         pass
         yield '\n  <p class="q-desc" style="margin:0;">No logged rows found in the past 30 days yet.</p>\n  '
     yield '\n</section>\n\n'
-    if (environment.getattr((undefined(name='stats') if l_0_stats is missing else l_0_stats), 'symptoms_30d') or environment.getattr((undefined(name='stats') if l_0_stats is missing else l_0_stats), 'med_changes')):
+    if ((environment.getattr((undefined(name='stats') if l_0_stats is missing else l_0_stats), 'symptoms_30d') or environment.getattr((undefined(name='stats') if l_0_stats is missing else l_0_stats), 'med_changes')) or environment.getattr((undefined(name='stats') if l_0_stats is missing else l_0_stats), 'exercises_30d')):
         pass
-        yield '\n<section class="card" aria-label="Symptoms and medication changes">\n  '
+        yield '\n<section class="card" aria-label="Symptoms, medication changes, and workouts">\n  '
         if environment.getattr((undefined(name='stats') if l_0_stats is missing else l_0_stats), 'symptoms_30d'):
             pass
             yield '\n  <p class="q-title" style="margin-block-end: 0.375rem;">Symptoms (7d / 30d)</p>\n  <ul style="margin:0 0 1rem;padding-inline-start:1.25rem;font-size:0.925rem;">\n    '
@@ -222,7 +222,11 @@ def block_content(context, missing=missing):
         yield '\n\n  '
         if environment.getattr((undefined(name='stats') if l_0_stats is missing else l_0_stats), 'med_changes'):
             pass
-            yield '\n  <p class="q-title" style="margin-block-end: 0.375rem;">Medication Changes (30d)</p>\n  <ul style="margin:0;padding-inline-start:1.25rem;font-size:0.925rem;">\n    '
+            yield '\n  <p class="q-title" style="margin-block-end: 0.375rem;">Medication Changes (30d)</p>\n  <ul style="margin:0'
+            if environment.getattr((undefined(name='stats') if l_0_stats is missing else l_0_stats), 'exercises_30d'):
+                pass
+                yield ' 0 1rem'
+            yield ';padding-inline-start:1.25rem;font-size:0.925rem;">\n    '
             for l_1_mc in environment.getattr((undefined(name='stats') if l_0_stats is missing else l_0_stats), 'med_changes'):
                 _loop_vars = {}
                 pass
@@ -232,6 +236,20 @@ def block_content(context, missing=missing):
                 yield escape(environment.getattr(l_1_mc, 'change'))
                 yield '</li>\n    '
             l_1_mc = missing
+            yield '\n  </ul>\n  '
+        yield '\n\n  '
+        if environment.getattr((undefined(name='stats') if l_0_stats is missing else l_0_stats), 'exercises_30d'):
+            pass
+            yield '\n  <p class="q-title" style="margin-block-end: 0.375rem;">Workouts (30d)</p>\n  <ul style="margin:0;padding-inline-start:1.25rem;font-size:0.925rem;">\n    '
+            for l_1_ex in environment.getattr((undefined(name='stats') if l_0_stats is missing else l_0_stats), 'exercises_30d'):
+                _loop_vars = {}
+                pass
+                yield '\n    <li><strong>'
+                yield escape(environment.getattr(l_1_ex, 'date'))
+                yield ':</strong> '
+                yield escape(environment.getattr(l_1_ex, 'exercises'))
+                yield '</li>\n    '
+            l_1_ex = missing
             yield '\n  </ul>\n  '
         yield '\n</section>\n'
     yield '\n'
@@ -247,4 +265,4 @@ def block_scripts(context, missing=missing):
     yield "\n<script>\n  (() => {\n    const form = document.getElementById('insights-form');\n    const btn = document.getElementById('generate-btn');\n    if (form && btn) {\n      form.addEventListener('submit', () => {\n        btn.disabled = true;\n        btn.textContent = 'Analyzing...';\n      });\n    }\n    const copyBtn = document.getElementById('copy-btn');\n    const raw = document.getElementById('raw-summary');\n    if (copyBtn && raw) {\n      copyBtn.addEventListener('click', async () => {\n        try {\n          await navigator.clipboard.writeText(raw.value);\n          copyBtn.textContent = 'Copied!';\n          setTimeout(() => { copyBtn.textContent = 'Copy summary'; }, 2000);\n        } catch {\n          copyBtn.textContent = 'Copy failed';\n        }\n      });\n    }\n  })();\n</script>\n"
 
 blocks = {'title': block_title, 'head': block_head, 'content': block_content, 'scripts': block_scripts}
-debug_info = '1=12&2=17&4=29&53=39&57=80&61=82&66=88&68=91&72=94&74=97&78=100&82=103&84=106&90=109&93=111&99=115&105=119&110=122&114=124&115=126&122=129&124=133&127=137&128=140&146=144&148=148&149=150&150=152&151=163&153=174&154=177&157=186&168=201&170=204&173=207&174=210&175=214&180=223&183=226&184=230&192=239'
+debug_info = '1=12&2=17&4=29&53=39&57=80&61=82&66=88&68=91&72=94&74=97&78=100&82=103&84=106&90=109&93=111&99=115&105=119&110=122&114=124&115=126&122=129&124=133&127=137&128=140&146=144&148=148&149=150&150=152&151=163&153=174&154=177&157=186&168=201&170=204&173=207&174=210&175=214&180=223&182=226&183=230&184=234&189=241&192=244&193=248&201=257'

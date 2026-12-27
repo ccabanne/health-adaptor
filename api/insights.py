@@ -47,6 +47,12 @@ HEADER_TO_KEY: dict[str, str] = {
     "respiratory rate": "respiratory_rate",
     "spo2 (%)": "spo2_pct",
     "steps": "steps",
+    "sleep light (min)": "sleep_light_min",
+    "active zone minutes": "active_zone_minutes",
+    "exercises": "exercises",
+    "hr min (bpm)": "hr_min_bpm",
+    "hr avg (bpm)": "hr_avg_bpm",
+    "hr max (bpm)": "hr_max_bpm",
 }
 
 METRIC_DEFS: list[tuple[str, str, str, int]] = [
@@ -54,13 +60,18 @@ METRIC_DEFS: list[tuple[str, str, str, int]] = [
     ("sleep_efficiency_pct", "Sleep Efficiency", "%", 1),
     ("sleep_deep_min", "Deep Sleep", "min", 0),
     ("sleep_rem_min", "REM Sleep", "min", 0),
+    ("sleep_light_min", "Light Sleep", "min", 0),
     ("sleep_awake_min", "Awake Time", "min", 0),
     ("hrv_ms", "HRV", "ms", 1),
     ("resting_hr_bpm", "Resting HR", "bpm", 1),
+    ("hr_min_bpm", "HR Min", "bpm", 0),
+    ("hr_avg_bpm", "HR Avg", "bpm", 0),
+    ("hr_max_bpm", "HR Max", "bpm", 0),
     ("skin_temp_delta_c", "Skin Temp Δ", "°C", 2),
     ("respiratory_rate", "Respiratory Rate", "br/m", 1),
     ("spo2_pct", "SpO2", "%", 1),
     ("steps", "Steps", "", 0),
+    ("active_zone_minutes", "Active Zone Min", "min", 0),
     ("anxiety", "Anxiety (0–5)", "", 2),
     ("sensitivity", "Sensitivity (0–5)", "", 2),
     ("outlook", "Outlook (0–10)", "", 2),
@@ -106,6 +117,7 @@ class TrendStats:
     symptoms_7d: list[tuple[str, int]] = field(default_factory=list)
     symptoms_30d: list[tuple[str, int]] = field(default_factory=list)
     med_changes: list[dict[str, str]] = field(default_factory=list)
+    exercises_30d: list[dict[str, str]] = field(default_factory=list)
     notable_days: list[str] = field(default_factory=list)
     entries_30d_rows: list[dict[str, str]] = field(default_factory=list, repr=False, compare=False)
 
@@ -130,6 +142,7 @@ class TrendStats:
             "symptoms_7d": dict(self.symptoms_7d),
             "symptoms_30d": dict(self.symptoms_30d),
             "med_changes": self.med_changes,
+            "exercises_30d": self.exercises_30d,
         }
 
 
@@ -336,6 +349,7 @@ def compute_trend_stats(
     entries_7: list[dict[str, str]] = []
     med_changes: list[dict[str, str]] = []
     med_date_set: set[date] = set()
+    exercises_30d: list[dict[str, str]] = []
 
     for e in entries:
         d_str = e.get("date", "")
@@ -354,6 +368,9 @@ def compute_trend_stats(
         if med_val and med_val.strip().lower() not in {"", "none", "n/a", "no", "-"}:
             med_changes.append({"date": d_str, "change": med_val})
             med_date_set.add(d)
+        ex_val = (e.get("exercises") or "").strip()
+        if ex_val:
+            exercises_30d.append({"date": d_str, "exercises": ex_val})
 
     metrics: list[MetricStat] = []
     notable_best: dict[str, tuple[float, dict[str, str]]] = {}
@@ -446,6 +463,7 @@ def compute_trend_stats(
         symptoms_7d=_extract_symptoms(entries_7),
         symptoms_30d=_extract_symptoms(entries_30),
         med_changes=med_changes,
+        exercises_30d=exercises_30d,
         notable_days=notable,
         entries_30d_rows=entries_30,
     )
@@ -531,6 +549,10 @@ def build_insights_prompt(
             f"out={e.get('outlook', '')}",
             f"spd={e.get('mental_speed', '')}",
         ]
+        if e.get("active_zone_minutes"):
+            parts.append(f"azm={e['active_zone_minutes']}")
+        if e.get("exercises"):
+            parts.append(f"ex=[{e['exercises']}]")
         if e.get("symptoms"):
             parts.append(f"sym=[{e['symptoms']}]")
         if e.get("medication_change"):

@@ -671,6 +671,31 @@
       font-weight: 500;
     }
 
+    .extra-status-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      margin-block-start: 0.5rem;
+      font-size: 0.8125rem;
+      color: var(--muted);
+    }
+
+    .extra-status-row[hidden],
+    .extra-metrics-details[hidden] {
+      display: none;
+    }
+
+    .extra-status-warn {
+      color: var(--warn-text);
+    }
+
+    .extra-retry-btn {
+      padding: 0.25rem 0.5rem;
+      min-height: 32px;
+      font-size: 0.8125rem;
+    }
+
     .visually-hidden:where(:not(:focus-within, :active)) {
       position: absolute !important;
       clip-path: inset(50%) !important;
