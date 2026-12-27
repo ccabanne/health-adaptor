@@ -246,6 +246,28 @@ def _parse_iso_utc(iso_str: str) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
+def _to_local_dt(dt_utc: datetime, raw_offset: Any, tz: ZoneInfo) -> datetime:
+    offset_sec = _parse_utc_offset_seconds(raw_offset)
+    if offset_sec is not None:
+        return dt_utc + timedelta(seconds=offset_sec)
+    return dt_utc.astimezone(tz)
+
+
+def _is_overnight_nap_candidate(
+    c_start: datetime,
+    c_end: datetime,
+    *,
+    is_preceding: bool,
+    raw_offset: Any,
+    tz: ZoneInfo,
+) -> bool:
+    if is_preceding:
+        local_end = _to_local_dt(c_end, raw_offset, tz)
+        return local_end.hour >= 20 or local_end.hour < 10
+    local_start = _to_local_dt(c_start, raw_offset, tz)
+    return local_start.hour < 9 or local_start.hour >= 20
+
+
 def _select_overnight_sleep_records(
     all_sleeps: list[dict[str, Any]],
     target_day_str: str,
@@ -290,13 +312,12 @@ def _select_overnight_sleep_records(
     if anchor_start is None or anchor_end is None or anchor_end <= anchor_start:
         return [anchor]
 
-    candidates: list[tuple[datetime, datetime, dict[str, Any]]] = []
+    candidates: list[tuple[datetime, datetime, bool, Any, dict[str, Any]]] = []
     for s in all_sleeps:
         if s is anchor:
             continue
         metadata = s.get("metadata") or {}
-        if metadata.get("nap") is True:
-            continue
+        is_nap = metadata.get("nap") is True
         interval = s.get("interval") or {}
         if metadata.get("mainSleep") is True:
             end_day = _interval_time_to_local_date(
@@ -310,7 +331,7 @@ def _select_overnight_sleep_records(
         s_end = _parse_iso_utc(interval.get("endTime", ""))
         if s_start is None or s_end is None or s_end <= s_start:
             continue
-        candidates.append((s_start, s_end, s))
+        candidates.append((s_start, s_end, is_nap, interval.get("endUtcOffset"), s))
 
     cluster: list[tuple[datetime, datetime, dict[str, Any]]] = [
         (anchor_start, anchor_end, anchor)
@@ -321,19 +342,29 @@ def _select_overnight_sleep_records(
     while candidates:
         best_idx = -1
         best_key: tuple[float, float] | None = None
-        for idx, (c_start, c_end, _c_rec) in enumerate(candidates):
+        for idx, (c_start, c_end, is_nap, end_utc_offset, _c_rec) in enumerate(candidates):
             if not all(c_end <= seg_s or c_start >= seg_e for seg_s, seg_e, _ in cluster):
                 continue
             gap_sec: float | None = None
+            is_prec = False
             if c_end <= cluster_start:
                 diff = (cluster_start - c_end).total_seconds()
                 if 0.0 <= diff <= MAX_SPLIT_SLEEP_GAP_SECONDS:
                     gap_sec = diff
+                    is_prec = True
             elif c_start >= cluster_end:
                 diff = (c_start - cluster_end).total_seconds()
                 if 0.0 <= diff <= MAX_SPLIT_SLEEP_GAP_SECONDS:
                     gap_sec = diff
             if gap_sec is None:
+                continue
+            if is_nap and not _is_overnight_nap_candidate(
+                c_start,
+                c_end,
+                is_preceding=is_prec,
+                raw_offset=end_utc_offset,
+                tz=tz,
+            ):
                 continue
             dur_sec = (c_end - c_start).total_seconds()
             cand_key = (gap_sec, -dur_sec)
@@ -343,7 +374,7 @@ def _select_overnight_sleep_records(
         if best_idx < 0:
             break
         picked = candidates.pop(best_idx)
-        cluster.append(picked)
+        cluster.append((picked[0], picked[1], picked[4]))
         if picked[0] < cluster_start:
             cluster_start = picked[0]
         if picked[1] > cluster_end:
@@ -471,42 +502,84 @@ async def fetch_sleep(
 
     import httpx
 
-    try:
-        resp = await client.get(
-            url,
-            headers=headers,
-            params=params,
-            timeout=HTTP_TIMEOUT_SECONDS,
-        )
-    except httpx.HTTPError as exc:
-        logger.warning("Sleep API request failed: %s", exc)
-        return None, "Could not reach Google Health for sleep data. Please enter it manually."
-
-    if resp.status_code != 200:
-        logger.warning("Sleep API returned status %s: %s", resp.status_code, resp.text[:2000])
-        return (
-            None,
-            f"Google Health sleep lookup failed (HTTP {resp.status_code}). Please enter it manually.",
-        )
-
-    try:
-        payload = resp.json()
-    except ValueError:
-        return None, "Received an invalid response for sleep data. Please enter it manually."
-
-    data_points = payload.get("dataPoints") or []
     all_sleeps: list[dict[str, Any]] = []
-    for dp in data_points:
-        if not isinstance(dp, dict):
-            continue
-        sleep_obj = dp.get("sleep") if isinstance(dp.get("sleep"), dict) else dp
-        all_sleeps.append(sleep_obj)
+    page_token: str | None = None
+    seen_tokens: set[str] = set()
+    for page_idx in range(4):
+        req_params: dict[str, Any] = dict(params)
+        if page_token:
+            req_params["pageToken"] = page_token
+        try:
+            resp = await client.get(
+                url,
+                headers=headers,
+                params=req_params,
+                timeout=HTTP_TIMEOUT_SECONDS,
+            )
+        except httpx.HTTPError as exc:
+            logger.warning("Sleep API request failed: %s", exc)
+            if page_idx == 0:
+                return (
+                    None,
+                    "Could not reach Google Health for sleep data. Please enter it manually.",
+                )
+            break
+
+        if resp.status_code != 200:
+            logger.warning("Sleep API returned status %s: %s", resp.status_code, resp.text[:2000])
+            if page_idx == 0:
+                return (
+                    None,
+                    f"Google Health sleep lookup failed (HTTP {resp.status_code}). Please enter it manually.",
+                )
+            break
+
+        try:
+            payload = resp.json()
+        except ValueError:
+            if page_idx == 0:
+                return (
+                    None,
+                    "Received an invalid response for sleep data. Please enter it manually.",
+                )
+            break
+
+        data_points = payload.get("dataPoints") or []
+        for dp in data_points:
+            if not isinstance(dp, dict):
+                continue
+            sleep_obj = dp.get("sleep") if isinstance(dp.get("sleep"), dict) else dp
+            all_sleeps.append(sleep_obj)
+
+        next_token = payload.get("nextPageToken")
+        if not next_token or not isinstance(next_token, str) or next_token in seen_tokens:
+            break
+        seen_tokens.add(next_token)
+        page_token = next_token
 
     selected = _select_overnight_sleep_records(
         all_sleeps,
         today.isoformat(),
         tz,
         allow_missing_end_date=True,
+    )
+    sleep_summaries = [
+        "[%s..%s mainSleep=%s nap=%s asleep=%s]"
+        % (
+            (s.get("interval") or {}).get("startTime", ""),
+            (s.get("interval") or {}).get("endTime", ""),
+            (s.get("metadata") or {}).get("mainSleep"),
+            (s.get("metadata") or {}).get("nap"),
+            (s.get("summary") or {}).get("minutesAsleep"),
+        )
+        for s in all_sleeps
+    ]
+    logger.info(
+        "Sleep fetch %s: fetched=%d selected=%d records=%s",
+        today.isoformat(),
+        len(all_sleeps),
+        len(selected),
+        " ".join(sleep_summaries),
     )
     if not selected:
         return None, "No main sleep record found for today yet. You can enter it manually."

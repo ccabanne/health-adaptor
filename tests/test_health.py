@@ -808,3 +808,143 @@ def test_fetch_sleep_excludes_naps_and_overlapping_duplicates():
     assert data["sleep_awake_min"] == 20
     assert data["sleep_efficiency_pct"] == round(400 / 420 * 100.0, 1)
 
+
+def test_fetch_sleep_merges_short_overnight_segment_flagged_as_nap_and_excludes_daytime_naps():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "dataPoints": [
+                    {
+                        "sleep": {
+                            # Early-evening nap: 2026-12-26 18:30 -> 19:15 PST (gap 3h19m, ends before 20:00 -> excluded)
+                            "interval": {
+                                "startTime": "2026-12-27T02:30:00Z",
+                                "endTime": "2026-12-27T03:15:00Z",
+                                "endUtcOffset": "-28800s",
+                            },
+                            "summary": {
+                                "minutesAsleep": "40",
+                                "minutesInSleepPeriod": "45",
+                                "minutesAwake": "5",
+                            },
+                            "metadata": {"mainSleep": False, "nap": True},
+                        }
+                    },
+                    {
+                        "sleep": {
+                            # Short overnight segment 1 flagged nap=True by Google Health (<3h, no stages):
+                            # 2026-12-26 22:34 -> 2026-12-27 00:02 PST (88m span, 85 asleep, 3 awake)
+                            "interval": {
+                                "startTime": "2026-12-27T06:34:00Z",
+                                "endTime": "2026-12-27T08:02:00Z",
+                                "endUtcOffset": "-28800s",
+                            },
+                            "summary": {
+                                "minutesAsleep": "85",
+                                "minutesInSleepPeriod": "88",
+                                "minutesAwake": "3",
+                            },
+                            "metadata": {"mainSleep": False, "nap": True},
+                        }
+                    },
+                    {
+                        "sleep": {
+                            # Anchor segment 2: 2026-12-27 02:07 -> 05:57 PST (230m span, 209 asleep, 21 awake)
+                            "interval": {
+                                "startTime": "2026-12-27T10:07:00Z",
+                                "endTime": "2026-12-27T13:57:00Z",
+                                "endUtcOffset": "-28800s",
+                            },
+                            "summary": {
+                                "minutesAsleep": "209",
+                                "minutesInSleepPeriod": "230",
+                                "minutesAwake": "21",
+                            },
+                            "metadata": {"mainSleep": True, "nap": False},
+                        }
+                    },
+                    {
+                        "sleep": {
+                            # Mid-morning nap: 2026-12-27 09:00 -> 09:45 PST (gap 3h03m, starts at 09:00 -> excluded)
+                            "interval": {
+                                "startTime": "2026-12-27T17:00:00Z",
+                                "endTime": "2026-12-27T17:45:00Z",
+                                "endUtcOffset": "-28800s",
+                            },
+                            "summary": {
+                                "minutesAsleep": "40",
+                                "minutesInSleepPeriod": "45",
+                                "minutesAwake": "5",
+                            },
+                            "metadata": {"mainSleep": False, "nap": True},
+                        }
+                    },
+                ]
+            },
+        )
+
+    def post_anchor_nap_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "dataPoints": [
+                    {
+                        "sleep": {
+                            # Anchor: 2026-12-26 22:30 -> 2026-12-27 02:30 PST
+                            "interval": {
+                                "startTime": "2026-12-27T06:30:00Z",
+                                "endTime": "2026-12-27T10:30:00Z",
+                                "endUtcOffset": "-28800s",
+                            },
+                            "summary": {
+                                "minutesAsleep": "230",
+                                "minutesInSleepPeriod": "240",
+                                "minutesAwake": "10",
+                            },
+                            "metadata": {"mainSleep": True, "nap": False},
+                        }
+                    },
+                    {
+                        "sleep": {
+                            # Post-anchor short overnight segment flagged nap=True:
+                            # 2026-12-27 04:30 -> 06:30 PST (starts < 09:00 -> merged)
+                            "interval": {
+                                "startTime": "2026-12-27T12:30:00Z",
+                                "endTime": "2026-12-27T14:30:00Z",
+                                "endUtcOffset": "-28800s",
+                            },
+                            "summary": {
+                                "minutesAsleep": "110",
+                                "minutesInSleepPeriod": "120",
+                                "minutesAwake": "10",
+                            },
+                            "metadata": {"mainSleep": False, "nap": True},
+                        }
+                    },
+                ]
+            },
+        )
+
+    async def _run(fn):
+        tz = health.get_local_date("America/Los_Angeles")[1]
+        async with httpx.AsyncClient(transport=httpx.MockTransport(fn)) as client:
+            return await health.fetch_sleep("tok", date(2026, 12, 27), tz, client)
+
+    data, err = asyncio.run(_run(handler))
+    assert err is None and data is not None
+    assert data["bedtime"] == "22:34"
+    assert data["wake_time"] == "05:57"
+    assert data["hours_slept"] == 4.9
+    # 3 + 21 + 125 min gap (00:02 -> 02:07) = 149
+    assert data["sleep_awake_min"] == 149
+    # 294 / 443 = 66.4%
+    assert data["sleep_efficiency_pct"] == 66.4
+
+    post_data, post_err = asyncio.run(_run(post_anchor_nap_handler))
+    assert post_err is None and post_data is not None
+    assert post_data["bedtime"] == "22:30"
+    assert post_data["wake_time"] == "06:30"
+    assert post_data["hours_slept"] == round((230 + 110) / 60.0, 2)
+    assert post_data["sleep_awake_min"] == 140
+
